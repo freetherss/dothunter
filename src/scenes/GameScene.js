@@ -1,720 +1,422 @@
 import Phaser from 'phaser';
-import StartScene from './StartScene.js';
 import Boss from '../sprites/Boss.js';
-import { itemMap, weaponStats, monsterStats, bossStats, stageConfig } from '../config/gameConfig.js';
+import UIManager from '../ui/UIManager.js';
+import WeaponSystem from '../systems/WeaponSystem.js';
+import StageManager from '../systems/StageManager.js';
+import UpgradeSystem from '../systems/UpgradeSystem.js';
+import ProceduralWeaponGenerator from '../systems/ProceduralWeaponGenerator.js';
+import SoundManager from '../utils/SoundManager.js';
+import { itemMap, weaponStats, weaponCombinations } from '../config/gameConfig.js';
 
-export default class GameScene extends Phaser.Scene { // Renamed from TestScene
+export default class GameScene extends Phaser.Scene {
     constructor() {
-        super('GameScene'); // Changed key
+        super('GameScene');
     }
 
     preload() {
-        // Load background
         this.load.image('game_bg', 'assets/images/background_800x600.png');
-
-        // Load player image
-        this.load.image('player_image', 'assets/images/player_128x128.png'); // Using 128x128 image
-        // Load monster images
+        this.load.image('bg_grass', 'assets/images/bg_grass.png');
+        this.load.image('bg_beach', 'assets/images/bg_beach.png');
+        this.load.image('bg_lava', 'assets/images/bg_lava.png');
+        this.load.image('bg_diamond', 'assets/images/bg_diamond.png');
+        this.load.image('player_image', 'assets/images/player_128x128.png');
         this.load.image('monster1_image', 'assets/images/monster1_128x128.png');
         this.load.image('monster2_image', 'assets/images/monster2_128x128.png');
         this.load.image('monster3_image', 'assets/images/monster3_128x128.png');
         this.load.image('monster4_image', 'assets/images/monster4_128x128.png');
-        
-        // Load boss spritesheet
+        this.load.image('monster_beach', 'assets/images/monster_beach.png');
+        this.load.image('monster_lava', 'assets/images/monster_lava.png');
+        this.load.image('monster_space', 'assets/images/monster_space.png');
+        this.load.image('monster_diamond', 'assets/images/monster_diamond.png');
         this.load.spritesheet('boss_sprites', 'assets/images/boss.png', { frameWidth: 528, frameHeight: 496 });
 
-        // Load effect images
         this.load.image('bullet_effect', 'assets/images/E_gun01.png');
         this.load.image('sword_effect', 'assets/images/E_sword01.png');
         this.load.image('missile_effect', 'assets/images/E_staf01.png');
         this.load.image('boss_bullet_effect', 'assets/images/E_staf01.png');
-
-        // Create reusable textures (only 'sword' is used for visual effect)
-        // This 'sword' is a placeholder. It will be replaced.
-        this.add.graphics().fillStyle(0xcccccc).fillRect(0, 0, 48, 32).generateTexture('sword', 48, 32).destroy();
-        // Removed procedural bullet and magic_missile
-        
-        // Load item spritesheet
         this.load.spritesheet('item_sprites', 'assets/images/items.png', { frameWidth: 512, frameHeight: 512 });
-        
-        // Enemy Texture (now loaded from image)
-        // this.add.graphics().fillStyle(0xff0000).fillRect(0, 0, 32, 32).generateTexture('enemy', 32, 32).destroy();
+        this.load.spritesheet('weapon_sprites', 'assets/images/weapons_sheet.png', { frameWidth: 275, frameHeight: 384 });
+
+        // 파티클용 작은 도트 텍스처 생성
+        const g = this.add.graphics();
+        g.fillStyle(0xffffff, 1).fillRect(0, 0, 6, 6).generateTexture('hit_particle', 6, 6);
+        g.destroy();
     }
 
     create(data) {
-        // --- Assign configs to 'this' context ---
-        this.itemMap = itemMap;
-        this.weaponStats = weaponStats;
-        this.monsterStats = monsterStats;
-        this.bossStats = bossStats;
-        this.stageConfig = stageConfig;
+        this.bgImage = this.add.image(0, 0, 'bg_grass').setOrigin(0, 0).setDepth(-1);
 
-        // --- Background Setup ---
-        this.add.image(0, 0, 'game_bg').setOrigin(0, 0).setDepth(-1);
-
-        // --- Game State ---
         this.gameOver = false;
         this.score = 0;
 
-        // --- Player Setup ---
+        // Player Setup
         this.player = this.physics.add.sprite(this.cameras.main.width / 2, this.cameras.main.height / 2, 'player_image').setOrigin(0.5, 0.5);
-        // this.player.setScale(4); // No longer needed as image is already 128x128
-        this.player.body.setSize(64, 64).setOffset(32, 32); // Set body to 64x64 and offset for 128x128 sprite
+        this.player.body.setSize(64, 64).setOffset(32, 32);
         this.player.body.setCollideWorldBounds(true);
-        
+
         this.playerSpeed = 200;
         this.player.maxHealth = 100;
         this.player.health = this.player.maxHealth;
         this.player.isInvincible = false;
         this.player.isBeingKnockedBack = false;
         this.player.lastDirection = new Phaser.Math.Vector2(1, 0);
-        this.player.currentWeapon = 'gun'; // Start with a gun
+        this.weaponInventory = ['gun'];
+        this.maxWeaponSlots = 2;
+        this.fixedWeapon = null;
 
-        // --- Monster Setup ---
-        // Removed local definition of monsterStats
-        this.monsterKeys = Object.keys(monsterStats); // Use imported monsterStats
-
-        // --- Groups Setup ---
+        // Groups
         this.bullets = this.physics.add.group({ defaultKey: 'bullet_effect', maxSize: 30 });
         this.missiles = this.physics.add.group({ defaultKey: 'missile_effect', maxSize: 10 });
-        this.bossBullets = this.physics.add.group({ defaultKey: 'boss_bullet_effect', maxSize: 50 });
-        this.itemDrops = this.physics.add.group(); // Renamed from weaponDrops
-        this.enemies = this.physics.add.group({
-            // defaultKey is no longer as useful since we're choosing randomly
-            maxSize: 20
-        });
+        this.bossBullets = this.physics.add.group({ defaultKey: 'boss_bullet_effect', maxSize: 80 });
+        this.itemDrops = this.physics.add.group();
+        this.enemies = this.physics.add.group({ maxSize: 20 });
         this.bossGroup = this.physics.add.group();
 
-        // --- UI Setup ---
-        this.healthBarBg = this.add.graphics().fillStyle(0x808080, 1).fillRect(10, 10, 200, 20);
-        this.healthBar = this.add.graphics();
-        this.updateHealthBar();
+        // Managers & Systems
+        this.soundManager = new SoundManager();
+        this.uiManager = new UIManager(this);
+        this.weaponSystem = new WeaponSystem(this);
+        this.stageManager = new StageManager(this);
+        this.upgradeSystem = new UpgradeSystem(this);
 
-        this.weaponIconUI = this.add.sprite(220, 26, 'item_sprites', itemMap[this.player.currentWeapon].frame).setOrigin(0, 0.5).setScale(0.0625); // 32 / 512
-        
-        this.scoreText = this.add.text(this.cameras.main.width - 10, 10, `Score: ${this.score}`, { fontSize: '20px', fill: '#fff' }).setOrigin(1, 0);
-        
-        // --- Stage UI Elements ---
-        this.stageText = this.add.text(10, 40, 'Stage: 1', { fontSize: '20px', fill: '#fff' });
-        this.killsText = this.add.text(10, 60, 'Kills: 0/10', { fontSize: '20px', fill: '#fff' });
-        this.timerText = this.add.text(10, 80, 'Time: 00:00', { fontSize: '20px', fill: '#fff' });
+        this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
 
-        // --- Boss UI ---
-        const bossHealthBarX = this.cameras.main.width / 2 - 150;
-        this.bossHealthBarBg = this.add.graphics().fillStyle(0x808080, 1).fillRect(bossHealthBarX, 20, 300, 20).setVisible(false);
-        this.bossHealthBar = this.add.graphics().setVisible(false);
-
-        // --- Stage State ---
-        this.currentStage = 1;
-        this.stageKills = 0;
-        this.stageTimer = 0; // In seconds
-        this.isBossStage = false;
-        this.stageTimerEvent = null;
-        this.monsterSpawnTimerEvent = null;
-
-        // --- Input Setup ---
+        // Input
         this.keys = this.input.keyboard.addKeys('W,A,S,D');
-        this.input.on('pointerdown', this.performAttack, this);
-        this.lastAttackTime = 0;
+        this.input.keyboard.on('keydown-F', () => this.fuseWeapons());
+        this.input.on('pointerdown', (pointer) => this.weaponSystem.performAttack(pointer));
 
-        // 1. 일반 몬스터: 기존대로 collider 유지
+        // Collisions
         this.physics.add.collider(this.bullets, this.enemies, (projectile, enemy) => {
-            this.handleDamage(enemy, this.weaponStats.gun.damage);
-            projectile.destroy();
-        }, null, this);
+            this.handleDamage(enemy, projectile.customDamage ?? weaponStats.gun.damage);
+            this.triggerOnHitTraits(projectile, enemy);
+            if (!projectile.pierce) projectile.destroy();
+        });
         this.physics.add.overlap(this.bullets, this.bossGroup, (projectile, boss) => {
-            this.handleDamage(boss, this.weaponStats.gun.damage);
-            projectile.destroy();
-        }, null, this);
+            this.handleDamage(boss, projectile.customDamage ?? weaponStats.gun.damage);
+            this.triggerOnHitTraits(projectile, boss);
+            if (!projectile.pierce) projectile.destroy();
+        });
         this.physics.add.collider(this.missiles, this.enemies, (projectile, enemy) => {
-            this.handleDamage(enemy, this.weaponStats.magic.damage);
+            this.handleDamage(enemy, weaponStats.magic.damage);
             projectile.destroy();
-        }, null, this);
+        });
         this.physics.add.overlap(this.missiles, this.bossGroup, (projectile, boss) => {
-            this.handleDamage(boss, this.weaponStats.magic.damage);
+            this.handleDamage(boss, weaponStats.magic.damage);
             projectile.destroy();
-        }, null, this);
-        this.physics.add.collider(this.player, this.enemies, this.handlePlayerEnemyCollision, this.canCollidePlayerEnemy, this);
-        this.physics.add.overlap(this.player, this.bossGroup, this.handlePlayerEnemyCollision, this.canCollidePlayerEnemy, this);
-
-        // 2. 보스 탄막: 충돌 시 데미지 부여
+        });
+        this.physics.add.collider(this.player, this.enemies, this.handlePlayerEnemyCollision, () => !this.player.isInvincible, this);
+        this.physics.add.overlap(this.player, this.bossGroup, this.handlePlayerEnemyCollision, () => !this.player.isInvincible, this);
         this.physics.add.collider(this.player, this.bossBullets, (player, bullet) => {
             bullet.destroy();
-            this.handlePlayerDamage(10); // 탄막 데미지 고정 10
-        }, null, this);
-
+            if (!this.player.isInvincible) this.handlePlayerDamage(10);
+        });
         this.physics.add.overlap(this.player, this.itemDrops, this.handlePlayerPickupItem, null, this);
-        
-        // --- Timed Events ---
-        // These will be managed by the stage system
 
-        // Check for dev mode stage start from data or URL
-        const startStageFromData = data ? data.startStage : null;
-        let finalStartStage = null;
+        // Start Stage
+        const startStageFromData = data?.startStage;
+        const urlStage = new URLSearchParams(window.location.search).get('stage');
+        const targetStage = startStageFromData || urlStage;
 
-        if (startStageFromData) {
-            finalStartStage = startStageFromData;
+        if (targetStage === 'boss') {
+            this.stageManager.startBossStage();
+        } else if (targetStage && !isNaN(parseInt(targetStage, 10))) {
+            this.stageManager.startStage(parseInt(targetStage, 10));
         } else {
-            const urlParams = new URLSearchParams(window.location.search);
-            finalStartStage = urlParams.get('stage');
-        }
-
-        if (finalStartStage === 'boss') {
-            this.currentStage = 'boss';
-            this.updateStageUI();
-            this.startBossStage();
-        } else if (finalStartStage && !isNaN(parseInt(finalStartStage, 10))) {
-            this.startGame(parseInt(finalStartStage, 10));
-        } else {
-            this.startGame(1); // Default start
+            this.stageManager.startStage(1);
         }
     }
 
-    clearItemDrops() { // Renamed from clearWeaponDrops
-        // The 'true, true' arguments mean to remove from scene and destroy the game object.
-        this.itemDrops.clear(true, true);
-    }
-
-    updateStageUI() {
-        const currentStageConfig = this.stageConfig[this.currentStage];
-        const minutes = Math.floor(this.stageTimer / 60);
-        const seconds = this.stageTimer % 60;
-        const formattedTime = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-
-        this.stageText.setText(`Stage: ${this.currentStage}`);
-        this.killsText.setText(`Kills: ${this.stageKills}/${currentStageConfig.killTarget}`);
-        this.timerText.setText(`Time: ${formattedTime}`);
-    }
-
-    // --- Stage Management Methods ---
-    startGame(stageNumber) {
-        this.currentStage = stageNumber;
-        this.stageKills = 0;
-        this.isBossStage = false; // Reset boss stage flag
-
-        // Hide boss health bar
-        this.bossHealthBarBg.setVisible(false);
-        this.bossHealthBar.setVisible(false);
-
-        const currentStageConfig = this.stageConfig[this.currentStage];
-        this.stageTimer = currentStageConfig.timeLimit; // Set initial timer
-
-        // Clear existing game objects
-        this.enemies.clear(true, true);
-        this.bullets.clear(true, true);
-        this.missiles.clear(true, true);
-        this.itemDrops.clear(true, true);
-
-        // Stop existing timers
-        if (this.monsterSpawnTimerEvent) this.monsterSpawnTimerEvent.destroy();
-        if (this.stageTimerEvent) this.stageTimerEvent.destroy();
-
-        // Start monster spawning for the current stage
-        this.monsterSpawnTimerEvent = this.time.addEvent({
-            delay: currentStageConfig.monsterSpawnRate,
-            callback: this.spawnEnemy,
-            callbackScope: this,
-            loop: true
+    spawnHitParticles(x, y, tint = 0xffcc00) {
+        const particles = this.add.particles(x, y, 'hit_particle', {
+            speed: { min: 40, max: 140 },
+            scale: { start: 1, end: 0 },
+            lifespan: 250,
+            quantity: 6,
+            tint
         });
-
-        // Start stage timer
-        this.stageTimerEvent = this.time.addEvent({
-            delay: 1000, // 1 second
-            callback: this.handleStageTimeUp,
-            callbackScope: this,
-            loop: true
-        });
-
-        this.updateStageUI();
+        this.time.delayedCall(300, () => particles.destroy());
     }
-
-    checkStageCompletion() {
-        const currentStageConfig = this.stageConfig[this.currentStage];
-        if (this.stageKills >= currentStageConfig.killTarget && this.stageTimer > 0) {
-            this.advanceStage();
-        }
-    }
-
-    advanceStage() {
-        // Stop current stage timers
-        if (this.monsterSpawnTimerEvent) this.monsterSpawnTimerEvent.destroy();
-        if (this.stageTimerEvent) this.stageTimerEvent.destroy();
-
-        // Clear remaining enemies, projectiles, drops
-        this.enemies.clear(true, true);
-        this.bullets.clear(true, true);
-        this.missiles.clear(true, true);
-        this.itemDrops.clear(true, true);
-
-        this.currentStage++;
-        if (this.currentStage > 3) { // After stage 3, go to boss stage
-            this.startBossStage();
-        } else {
-            this.startGame(this.currentStage);
-        }
-    }
-
-    startBossStage() {
-        this.isBossStage = true;
-        this.stageText.setText('Stage: BOSS');
-        this.killsText.setText(''); // Hide kills text
-        this.timerText.setText('');   // Hide timer text
-
-        const centerX = this.cameras.main.width / 2;
-        
-        // Spawn the first boss from config
-        const bossKey = this.stageConfig['boss'].monsterTypes[0]; // This will be 'boss1'
-        const bossData = this.bossStats[bossKey];
-        const boss = new Boss(this, centerX, 150, 'boss_sprites', bossData);
-
-        this.bossGroup.add(boss);
-        boss.setScale(0.3);
-        boss.body.setSize(boss.width * 0.5, boss.height * 0.6).setOffset(boss.width * 0.25, boss.height * 0.2);
-
-        // Show and update boss health bar
-        this.bossHealthBarBg.setVisible(true);
-        this.bossHealthBar.setVisible(true);
-        this.updateBossHealthBar();
-    }
-
-    handleStageTimeUp() {
-        this.stageTimer--;
-        this.updateStageUI();
-
-        const currentStageConfig = this.stageConfig[this.currentStage];
-        if (this.stageTimer <= 0) {
-            this.stageTimerEvent.destroy(); // Stop the timer event
-            if (this.stageKills < currentStageConfig.killTarget) {
-                this.endGame('lose'); // Game over if time runs out and kill target not met
-            } else {
-                this.advanceStage(); // Advance if target met just as time ran out
-            }
-        }
-    }
-    
-    spawnEnemy() {
-        const x = Math.random() < 0.5 ? 0 : this.cameras.main.width;
-        const y = Math.random() * this.cameras.main.height;
-        
-        // Get current stage config
-        const currentStageConfig = this.stageConfig[this.currentStage];
-
-        // Randomly select a monster from the current stage's types
-        const randomMonsterKey = Phaser.Math.RND.pick(currentStageConfig.monsterTypes);
-        const monsterStat = this.monsterStats[randomMonsterKey];
-        
-        const enemy = this.enemies.get();
-        if (enemy) {
-            enemy.setTexture(randomMonsterKey);
-            enemy.setPosition(x, y);
-            
-            enemy.clearTint();
-            // Set stats as direct properties
-            enemy.hp = monsterStat.hp;
-            enemy.score = monsterStat.score;
-            enemy.isHit = false;
-            
-            enemy.setActive(true).setVisible(true).setScale(0.5).body.setSize(32, 32).setOffset(48, 48);
-        }
-    }
-    
-    canCollidePlayerEnemy(player, enemy) { return !player.isInvincible; }
 
     handleDamage(entity, damage) {
-        if (!entity.active || entity.isHit) return;
+        if (!entity || !entity.active) return;
 
-        // Check if the entity is a boss by checking for takeDamage method
-        if (typeof entity.takeDamage === 'function') {
-            entity.takeDamage(damage);
-            this.updateBossHealthBar();
-            // Flash red for boss
-            entity.setTint(0xff0000);
-            entity.isHit = true;
-            this.time.delayedCall(100, () => {
-                if (entity.active) {
-                    entity.clearTint();
-                    entity.isHit = false;
-                }
-            });
-
-            if (entity.hp <= 0) {
-                this.endGame('win'); // Win the game if boss is defeated
-            }
-            return;
-        }
-        
-        // Existing enemy damage logic
-        entity.hp -= damage;
+        const finalDamage = damage * (this.upgradeSystem?.damageMultiplier ?? 1);
+        entity.hp -= finalDamage;
+        this.soundManager.playHit();
+        this.spawnHitParticles(entity.x, entity.y, entity instanceof Boss ? 0xff4444 : 0xffcc00);
 
         entity.setTint(0xff0000);
-        entity.isHit = true;
-        entity.isStunned = true; // Stun the enemy
         this.time.delayedCall(100, () => {
-            if (entity.active) {
-                entity.clearTint();
-                entity.isHit = false;
-                entity.isStunned = false; // Unstun the enemy
-            }
+            if (entity.active) entity.clearTint();
         });
 
+        if (entity instanceof Boss) {
+            this.uiManager.updateBossHealthBar(entity);
+        }
+
         if (entity.hp <= 0) {
-            this.enemies.killAndHide(entity);
-            
-            this.stageKills++; // Increment stage kills
-            const scoreValue = entity.score || 10;
-            this.score += scoreValue;
-            this.scoreText.setText(`Score: ${this.score}`);
+            this.score += entity.scoreValue || 10;
+            this.uiManager.updateScore(this.score);
+            this.uiManager.updateLevel(this.upgradeSystem.level, this.score, this.upgradeSystem.nextLevelScore);
 
-            if (this.isBossStage) return; // No item drops during boss stage
-
-            if (Math.random() < 0.2) {
-                this.dropItem(entity.x, entity.y, 'potion');
+            if (entity instanceof Boss) {
+                entity.die();
+                this.stageManager.onBossKilled();
             } else {
-                const weaponType = Phaser.Math.RND.pick(['gun', 'sword', 'magic']);
-                this.dropItem(entity.x, entity.y, weaponType);
+                const dropRoll = Phaser.Math.Between(1, 100);
+                if (dropRoll <= 30) {
+                    const dropKeys = Object.keys(itemMap);
+                    this.dropItem(entity.x, entity.y, Phaser.Utils.Array.GetRandom(dropKeys));
+                }
+                entity.destroy();
+                this.stageManager.onEnemyKilled();
+                this.upgradeSystem.checkLevelUp(this.score);
             }
         }
     }
-    
-    dropItem(x, y, itemKey) {
-        const itemInfo = this.itemMap[itemKey];
-        if (!itemInfo) return;
 
-        const drop = this.itemDrops.create(x, y, 'item_sprites', itemInfo.frame);
-        if (drop) {
-            drop.setData('itemKey', itemKey);
-            drop.setData('itemType', itemInfo.type);
-            drop.setScale(0.075); // ~38px
-            drop.body.setSize(drop.width * drop.scaleX, drop.height * drop.scaleY);
+    dropItem(x, y, itemKey) {
+        const itemData = itemMap[itemKey];
+        if (!itemData) return;
+
+        const auraColor = itemData.type === 'heal' ? 0x00ff88 : (itemData.tint && itemData.tint !== 0xffffff ? itemData.tint : 0xffd700);
+        const aura = this.add.circle(x, y, 22, auraColor, 0.35).setDepth(1);
+
+        const dropScale = itemData.sheet === 'weapon_sprites' ? 0.14 : 0.085;
+        const drop = this.itemDrops.create(x, y, itemData.sheet || 'item_sprites', itemData.frame)
+            .setScale(dropScale)
+            .setTint(itemData.tint ?? 0xffffff)
+            .setDepth(2);
+        drop.itemKey = itemKey;
+        drop.aura = aura;
+
+        this.tweens.add({
+            targets: [drop, aura],
+            y: y - 6,
+            duration: 600,
+            yoyo: true,
+            repeat: -1,
+            ease: 'Sine.easeInOut'
+        });
+
+        drop.once('destroy', () => {
+            if (aura && aura.active) aura.destroy();
+        });
+
+        this.time.delayedCall(60000, () => {
+            if (drop.active) drop.destroy();
+        });
+    }
+
+    clearItemDrops() {
+        this.itemDrops.clear(true, true);
+    }
+
+    expandWeaponSlot() {
+        if (this.maxWeaponSlots < 6) {
+            this.maxWeaponSlots++;
+            this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
         }
+    }
+
+    discardWeaponAt(index) {
+        if (this.weaponInventory.length <= 1) return; // 최소 1개 유지 (2개 이상부터 버리기 가능)
+        this.weaponInventory.splice(index, 1);
+        this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+    }
+
+    triggerOnHitTraits(projectile, hitTarget) {
+        const traits = projectile.onHitTraits;
+        if (!traits || traits.length === 0) return;
+
+        if (traits.includes('explodeOnHit')) {
+            const blast = this.add.circle(hitTarget.x, hitTarget.y, 70, 0xff5500, 0.4);
+            this.time.delayedCall(120, () => blast.destroy());
+            this.enemies.children.each(e => {
+                if (e.active && e !== hitTarget && Phaser.Math.Distance.Between(hitTarget.x, hitTarget.y, e.x, e.y) <= 70) {
+                    this.handleDamage(e, 1);
+                }
+            });
+        }
+        if (traits.includes('chainLightning')) {
+            const other = this.enemies.getChildren().find(
+                e => e.active && e !== hitTarget && Phaser.Math.Distance.Between(hitTarget.x, hitTarget.y, e.x, e.y) <= 150
+            );
+            if (other) {
+                const g = this.add.graphics().lineStyle(2, 0x00ffff, 1).lineBetween(hitTarget.x, hitTarget.y, other.x, other.y);
+                this.time.delayedCall(100, () => g.destroy());
+                this.handleDamage(other, 1);
+            }
+        }
+    }
+
+    fuseWeapons() {
+        if (this.gameOver || this.upgradeSystem.isChoosing || this.isFusing) return;
+        if (this.weaponInventory.length < 2) return;
+
+        this.isFusing = true;
+        this.physics.pause();
+
+        const ingredients = [...this.weaponInventory];
+        this.weaponInventory = ['gun'];
+        const customWeapon = ProceduralWeaponGenerator.generate(ingredients);
+        this.fixedWeapon = customWeapon;
+        this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+
+        const cam = this.cameras.main;
+        const overlay = this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.75).setDepth(25);
+        const box = this.add.rectangle(cam.width / 2, cam.height / 2, 460, 220, 0x1a1a2e, 0.95)
+            .setStrokeStyle(4, 0xffd700)
+            .setDepth(26);
+        const header = this.add.text(cam.width / 2, cam.height / 2 - 75, '무기 조합 가챠 중...', {
+            fontSize: '20px',
+            fill: '#ffd700',
+            fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(27);
+        const slotText = this.add.text(cam.width / 2, cam.height / 2 - 10, '???', {
+            fontSize: '26px',
+            fill: '#ffffff',
+            fontStyle: 'bold',
+            align: 'center',
+            wordWrap: { width: 420 }
+        }).setOrigin(0.5).setDepth(27);
+        const traitText = this.add.text(cam.width / 2, cam.height / 2 + 50, '', {
+            fontSize: '15px',
+            fill: '#00ff88',
+            align: 'center'
+        }).setOrigin(0.5).setDepth(27);
+
+        const fakeNames = ['폭발하는 권총', '유도 대검', '수상한 마법봉', '거대한 산탄총', '번개 부메랑', '혼돈의 폭탄'];
+        let step = 0;
+        const totalSteps = 12;
+
+        const spinTimer = this.time.addEvent({
+            delay: 90,
+            repeat: totalSteps - 1,
+            callback: () => {
+                step++;
+                this.soundManager.playGachaTick();
+                slotText.setText(Phaser.Utils.Array.GetRandom(fakeNames));
+                slotText.setColor(Phaser.Display.Color.RandomRGB(150, 255).rgba);
+
+                if (step >= totalSteps) {
+                    this.soundManager.playFanfare();
+                    header.setText(`★ ${ingredients.length}개 무기 대합체 성공! ★`);
+                    slotText.setText(customWeapon.label);
+                    slotText.setColor('#ffd700');
+                    traitText.setText(`[특성: ${customWeapon.traitLabels.join(' + ')}]\n\n클릭하여 전투 재개`);
+
+                    overlay.setInteractive({ useHandCursor: true }).once('pointerdown', () => {
+                        [overlay, box, header, slotText, traitText].forEach(o => o.destroy());
+                        this.isFusing = false;
+                        this.physics.resume();
+                    });
+                }
+            }
+        });
     }
 
     handlePlayerPickupItem(player, drop) {
-        const itemKey = drop.getData('itemKey');
-        const itemType = drop.getData('itemType');
+        const itemData = itemMap[drop.itemKey];
+        if (!itemData) return;
 
-        if (itemType === 'weapon') {
-            this.player.currentWeapon = itemKey;
-            this.weaponIconUI.setFrame(this.itemMap[itemKey].frame); // Update UI icon
-            console.log(`Weapon changed to: ${itemKey}`);
-        } else if (itemType === 'heal') {
-            // Heal the player, but not beyond max health
-            this.player.health = Math.min(this.player.maxHealth, this.player.health + 25); // Heal for 25
-            this.updateHealthBar();
-            console.log(`Healed! Current health: ${this.player.health}`);
+        this.soundManager.playPickup();
+        if (itemData.type === 'weapon') {
+            if (this.weaponInventory.length < this.maxWeaponSlots) {
+                this.weaponInventory.push(drop.itemKey);
+            } else {
+                this.weaponInventory[this.weaponInventory.length - 1] = drop.itemKey;
+            }
+            this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+        } else if (itemData.type === 'heal') {
+            player.health = Math.min(player.maxHealth, player.health + 20);
+            this.uiManager.updateHealthBar(player.health, player.maxHealth);
         }
-        
         drop.destroy();
     }
 
-    handlePlayerDamage(damage) {
-        if (this.player.isInvincible) return;
-
-        this.player.health -= damage;
-        this.updateHealthBar();
-        if (this.player.health <= 0) {
-            this.player.setActive(false).setVisible(false);
-            this.endGame();
-            return;
-        }
-
-        // Apply player knockback and invincibility
-        this.player.isInvincible = true;
-        this.tweens.add({ targets: this.player, alpha: 0.5, ease: 'Cubic.easeOut', duration: 150, repeat: 3, yoyo: true, onComplete: () => { this.player.alpha = 1; } });
-        this.time.delayedCall(1200, () => { this.player.isInvincible = false; this.player.alpha = 1; });
-    }
-
     handlePlayerEnemyCollision(player, enemy) {
-        if (enemy.active) {
-            this.handlePlayerDamage(10);
-            
-            // Apply knockback
-            player.isBeingKnockedBack = true;
-            const knockbackDirection = new Phaser.Math.Vector2(player.x - enemy.x, player.y - enemy.y).normalize();
-            player.body.setVelocity(knockbackDirection.x * 150, knockbackDirection.y * 150);
-            this.time.delayedCall(150, () => { player.isBeingKnockedBack = false; });
-        }
-    }
-    
-    performAttack(pointer) {
-        if (this.player.currentWeapon === 'gun') {
-            this.fireBullet(pointer);
-        } else if (this.player.currentWeapon === 'sword') {
-            this.swingSword(pointer);
-        } else if (this.player.currentWeapon === 'magic') {
-            this.fireHomingMissile();
-        }
+        if (player.isInvincible || this.gameOver) return;
+
+        this.handlePlayerDamage(10);
+        player.isBeingKnockedBack = true;
+        const angle = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
+        this.physics.velocityFromRotation(angle, 250, player.body.velocity);
+
+        this.time.delayedCall(200, () => {
+            if (player.active) player.isBeingKnockedBack = false;
+        });
     }
 
-    fireHomingMissile() {
-        if (!this.player.active || this.time.now < this.lastAttackTime + 700) return; // 700ms cooldown for magic
-        this.lastAttackTime = this.time.now;
+    handlePlayerDamage(damage) {
+        this.player.health = Math.max(0, this.player.health - damage);
+        this.uiManager.updateHealthBar(this.player.health, this.player.maxHealth);
+        this.soundManager.playPlayerHit();
 
-        let closestEnemy = null;
-        let minDistance = Infinity;
-
-        // Homing missile target selection for boss stage
-        if (this.isBossStage) {
-            const boss = this.bossGroup.getFirstAlive();
-            if (boss) {
-                closestEnemy = boss;
-            }
-        } else {
-            this.enemies.getChildren().forEach(enemy => {
-                if (enemy.active) {
-                    const distance = Phaser.Math.Distance.Between(this.player.x, this.player.y, enemy.x, enemy.y);
-                    if (distance < minDistance) {
-                        minDistance = distance;
-                        closestEnemy = enemy;
-                    }
-                }
-            });
-        }
-
-        if (closestEnemy) {
-            const missile = this.missiles.get(this.player.x, this.player.y, 'missile_effect'); // Use new effect image
-            if (missile) {
-                missile.setActive(true).setVisible(true).setOrigin(0.5, 0.5);
-                missile.setScale(0.1); // Scale down to about 22x20
-                missile.body.setSize(missile.width * missile.scaleX, missile.height * missile.scaleY);
-
-                missile.setData('target', closestEnemy);
-                missile.setData('homing', true); // Flag to indicate it should be updated
-            }
-        }
-    }
-
-    fireBullet(pointer) {
-        if (!this.player.active || this.time.now < this.lastAttackTime + 200) return;
-        this.lastAttackTime = this.time.now;
-        const bullet = this.bullets.get(this.player.x, this.player.y, 'bullet_effect'); // Use new effect image
-        if (bullet) {
-            bullet.setActive(true).setVisible(true).setOrigin(0.5, 0.5);
-            bullet.setScale(0.1); // Scale down to about 39.5x24.6
-            // Set body size based on scaled image
-            bullet.body.setSize(bullet.width * bullet.scaleX, bullet.height * bullet.scaleY);
-            
-            // Calculate direction and set rotation
-            const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, pointer.x, pointer.y);
-            bullet.rotation = angle; // Image faces right, so set directly
-            
-            this.physics.moveTo(bullet, pointer.x, pointer.y, 500);
-        }
-    }
-
-    swingSword(pointer) {
-        if (!this.player.active || this.time.now < this.lastAttackTime + 500) return;
-        this.lastAttackTime = this.time.now;
-
-        const playerCenterX = this.player.x;
-        const playerCenterY = this.player.y;
-
-        const attackDirection = new Phaser.Math.Vector2(pointer.x - playerCenterX, pointer.y - playerCenterY).normalize();
-
-        // Use the new sword effect image
-        const visualSword = this.add.sprite(playerCenterX, playerCenterY, 'sword_effect');
-        visualSword.setOrigin(0.5, 0.5);
-        visualSword.setScale(0.1); // Scale down to about 40x32
-        visualSword.rotation = attackDirection.angle();
-
-        // Offset the visual sword from the player's center to simulate a swing
-        const visualOffset = 64 * 0.5; // Half of player's sprite, scaled down
-        visualSword.x += (attackDirection.x * visualOffset);
-        visualSword.y += (attackDirection.y * visualOffset);
-
-        this.time.delayedCall(150, () => { visualSword.destroy(); });
-
-        let hitbox = new Phaser.Geom.Rectangle(0, 0, 0, 0);
-        
-        // Threshold to distinguish between cardinal and diagonal
-        const diagonalThreshold = 0.707; // cos(45 degrees) is approx 0.707
-        const cardinalOffset = 64; // Distance for cardinal attacks from player center
-        const diagonalOffset = 45; // Distance for diagonal attacks from player center
-
-        // Determine target center for the hitbox
-        let hitboxTargetCenterX = playerCenterX;
-        let hitboxTargetCenterY = playerCenterY;
-
-        if (Math.abs(attackDirection.x) > diagonalThreshold && Math.abs(attackDirection.y) < (1 - diagonalThreshold)) { // Strongly Horizontal
-            hitbox.setSize(64, 48); // Wide
-            hitboxTargetCenterX = playerCenterX + (attackDirection.x > 0 ? cardinalOffset : -cardinalOffset);
-            hitboxTargetCenterY = playerCenterY;
-        } else if (Math.abs(attackDirection.y) > diagonalThreshold && Math.abs(attackDirection.x) < (1 - diagonalThreshold)) { // Strongly Vertical
-            hitbox.setSize(48, 64); // Tall
-            hitboxTargetCenterX = playerCenterX;
-            hitboxTargetCenterY = playerCenterY + (attackDirection.y > 0 ? cardinalOffset : -cardinalOffset);
-        } else { // Diagonal (both x and y components are significant)
-            hitbox.setSize(64, 64); // Square hitbox for diagonals
-            hitboxTargetCenterX = playerCenterX + (attackDirection.x * diagonalOffset);
-            hitboxTargetCenterY = playerCenterY + (attackDirection.y * diagonalOffset);
-        }
-
-        // Set hitbox position based on calculated target center
-        hitbox.x = hitboxTargetCenterX - (hitbox.width / 2);
-        hitbox.y = hitboxTargetCenterY - (hitbox.height / 2);
-        
-        this.enemies.getChildren().forEach(enemy => {
-            if (enemy.active) {
-                const enemyHitboxGeom = new Phaser.Geom.Rectangle(enemy.body.x, enemy.body.y, enemy.body.width, enemy.body.height);
-
-                if (Phaser.Geom.Intersects.RectangleToRectangle(hitbox, enemyHitboxGeom)) {
-                    this.handleDamage(enemy, weaponStats.sword.damage);
-                }
+        this.player.isInvincible = true;
+        this.player.setAlpha(0.5);
+        this.time.delayedCall(1000, () => {
+            if (this.player.active) {
+                this.player.isInvincible = false;
+                this.player.setAlpha(1);
             }
         });
 
-        // Check for boss collision
-        this.bossGroup.getChildren().forEach(boss => {
-            if (boss.active) {
-                const bossHitboxGeom = new Phaser.Geom.Rectangle(boss.body.x, boss.body.y, boss.body.width, boss.body.height);
-                if (Phaser.Geom.Intersects.RectangleToRectangle(hitbox, bossHitboxGeom)) {
-                    this.handleDamage(boss, weaponStats.sword.damage);
-                }
-            }
-        });
-
-        // Removed debugGraphics: No longer drawing green rectangle
-    }
-
-    updateBossHealthBar() {
-        const boss = this.bossGroup.getFirstAlive();
-        if (!boss) {
-            this.bossHealthBar.clear();
-            return;
+        if (this.player.health <= 0) {
+            this.endGame('lose');
         }
-        
-        const fullWidth = 300;
-        const x = this.cameras.main.width / 2 - 150;
-        const y = 20;
-        const width = fullWidth * (boss.hp / boss.maxHealth);
-
-        this.bossHealthBar.clear();
-        this.bossHealthBar.fillStyle(0xff0000, 1).fillRect(x, y, width, 20);
     }
 
-    updateHealthBar() {
-        this.healthBar.clear();
-        this.healthBar.fillStyle(0x00ff00, 1).fillRect(10, 10, 200 * (this.player.health / this.player.maxHealth), 20);
-    }
-
-    endGame(result = 'lose') { // Added result parameter
+    endGame(result = 'lose') {
+        if (this.gameOver) return;
         this.gameOver = true;
-        this.time.removeAllEvents();
+        this.stageManager.clearTimers();
         this.physics.pause();
 
-        this.player.setVisible(false);
-        this.enemies.getChildren().forEach(enemy => enemy.setVisible(false).body.stop());
-        this.bossGroup.getChildren().forEach(boss => boss.setVisible(false).body.stop());
-        this.bullets.getChildren().forEach(bullet => bullet.setVisible(false).body.stop());
-        this.bossBullets.getChildren().forEach(bullet => bullet.setVisible(false).body.stop());
-        this.missiles.getChildren().forEach(missile => missile.setVisible(false).body.stop());
-        this.itemDrops.getChildren().forEach(drop => drop.setVisible(false).body.stop());
+        const cam = this.cameras.main;
+        const title = result === 'win' ? 'VICTORY!' : 'GAME OVER';
+        const color = result === 'win' ? '#00ff88' : '#ff4444';
 
-        // Hide boss UI
-        this.bossHealthBarBg.setVisible(false);
-        this.bossHealthBar.setVisible(false);
+        this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.6).setDepth(10);
+        this.add.text(cam.width / 2, cam.height / 2 - 60, title, { fontSize: '48px', fill: color, fontStyle: 'bold' }).setOrigin(0.5).setDepth(11);
+        this.add.text(cam.width / 2, cam.height / 2, `Final Score: ${this.score}`, { fontSize: '24px', fill: '#fff' }).setOrigin(0.5).setDepth(11);
 
-        const centerX = this.cameras.main.width / 2;
-        const centerY = this.cameras.main.height / 2;
+        const restartBtn = this.add.text(cam.width / 2, cam.height / 2 + 60, 'Click to Restart', {
+            fontSize: '22px',
+            fill: '#ffff00',
+            backgroundColor: '#333',
+            padding: { x: 16, y: 8 }
+        }).setOrigin(0.5).setDepth(11).setInteractive({ useHandCursor: true });
 
-        let gameOverText = 'GAME OVER';
-        let fillColor = '#ff0000'; // Red for lose
-        if (result === 'win') {
-            gameOverText = 'YOU WIN!';
-            fillColor = '#00ff00'; // Green for win
-        }
-
-        this.add.text(centerX, centerY - 50, gameOverText, { fontSize: '48px', fill: fillColor }).setOrigin(0.5);
-        this.add.text(centerX, centerY, `Final Score: ${this.score}`, { fontSize: '24px', fill: '#fff' }).setOrigin(0.5);
-
-        const restartButton = this.add.text(centerX, centerY + 50, 'RESTART', { fontSize: '32px', fill: '#0f0' }).setOrigin(0.5).setInteractive();
-        restartButton.on('pointerdown', () => { this.scene.start('GameScene', { startStage: 1 }); });
+        restartBtn.on('pointerdown', () => this.scene.restart());
     }
 
     update(time, delta) {
         if (this.gameOver) return;
-        if (!this.player.active) {
-            this.enemies.getChildren().forEach(enemy => enemy.body.setVelocity(0));
-            return;
-        }
 
+        // Player Movement
         if (!this.player.isBeingKnockedBack) {
-            this.player.body.setVelocity(0);
-            let velocityX = 0;
-            let velocityY = 0;
-            if (this.keys.W.isDown) { velocityY = -1; }
-            if (this.keys.S.isDown) { velocityY = 1; }
-            if (this.keys.A.isDown) { velocityX = -1; }
-            if (this.keys.D.isDown) { velocityX = 1; }
+            let vx = 0;
+            let vy = 0;
+            if (this.keys.A.isDown) vx -= 1;
+            if (this.keys.D.isDown) vx += 1;
+            if (this.keys.W.isDown) vy -= 1;
+            if (this.keys.S.isDown) vy += 1;
 
-            // Flip player based on horizontal movement
-            if (velocityX < 0) {
-                this.player.flipX = false; // Moving left, now faces left
-            } else if (velocityX > 0) {
-                this.player.flipX = true; // Moving right, now faces right
-            }
-
-            const moveVector = new Phaser.Math.Vector2(velocityX, velocityY).normalize().scale(this.playerSpeed);
-            this.player.body.setVelocity(moveVector.x, moveVector.y);
-
-            if (moveVector.length() > 0) {
-                this.player.lastDirection.set(moveVector.x, moveVector.y).normalize();
+            if (vx !== 0 || vy !== 0) {
+                const vec = new Phaser.Math.Vector2(vx, vy).normalize();
+                this.player.lastDirection.copy(vec);
+                this.player.body.setVelocity(vec.x * this.playerSpeed, vec.y * this.playerSpeed);
+                this.player.flipX = vx < 0;
+            } else {
+                this.player.body.setVelocity(0, 0);
             }
         }
 
-        this.enemies.getChildren().forEach(enemy => {
-            if (enemy.active && !enemy.isStunned) {
-                this.physics.moveToObject(enemy, this.player, 100);
-
-                // Flip enemy based on horizontal movement
-                if (enemy.body.velocity.x < 0) {
-                    enemy.flipX = true; // Moving left
-                } else if (enemy.body.velocity.x > 0) {
-                    enemy.flipX = false; // Moving right
-                }
-            }
-        });
-        
-        this.bossBullets.getChildren().forEach(bullet => {
-            if (bullet.active && (bullet.x < 0 || bullet.x > this.cameras.main.width || bullet.y < 0 || bullet.y > this.cameras.main.height)) {
-                bullet.destroy();
-            }
-        });
-
-        this.missiles.getChildren().forEach(missile => {
-
-            if (missile.active) {
-                if (missile.x < 0 || missile.x > this.cameras.main.width || missile.y < 0 || missile.y > this.cameras.main.height) {
-                    missile.destroy();
-                    return;
-                }
-                const target = missile.getData('target');
-                if (target && target.active) {
-                    this.physics.moveToObject(missile, target, 250); // Homing speed
-                    missile.rotation = missile.body.angle; // Rotate to face direction of movement
-                } else {
-                    // If target is gone, stop homing and let it fly straight, or just destroy it.
-                    // For simplicity, we'll destroy it.
-                    missile.destroy();
-                }
-            }
-        });
-
-        // Stage Timer and Completion Check
-        if (!this.gameOver && !this.isBossStage) {
-            if (this.stageTimerEvent && !this.stageTimerEvent.paused && this.stageTimer > 0) {
-                // The timer itself decrements stageTimer and calls updateStageUI, no need to do it here
-            } else if (this.stageTimer <= 0 && !this.gameOver) { // If timer reached 0 but not yet game over
-                this.handleStageTimeUp();
-            }
-            this.checkStageCompletion(); // Check kill goal
-        }
-
-        // Update bosses
-        this.bossGroup.getChildren().forEach(boss => {
-            if (boss.active) {
-                boss.update(time, delta);
-            }
-        });
+        // Update Entities & Missiles
+        this.weaponSystem.updateMissiles();
+        this.enemies.children.each(enemy => enemy.active && enemy.update(time, delta));
+        this.bossGroup.children.each(boss => boss.active && boss.update(time, delta));
     }
 }

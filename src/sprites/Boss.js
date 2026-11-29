@@ -6,13 +6,18 @@ export default class Boss extends Phaser.Physics.Arcade.Sprite {
 
         scene.add.existing(this);
         scene.physics.add.existing(this);
+        this.setScale(0.75);
+        this.body.setSize(280, 260).setOffset(124, 118);
         this.body.setImmovable(true); // 물리적 밀려남 방지
         this.body.moves = true; // 이동은 가능
 
         this.scene = scene;
         this.hp = bossData.hp;
         this.maxHealth = bossData.hp;
+        this.scoreValue = bossData.score || 1000;
         this.moveSpeed = bossData.moveSpeed || 100; // 설정된 속도 사용
+        this.attackPatterns = bossData.attackPatterns || ['circle'];
+        this.patternIndex = 0;
 
         // Removing this as it conflicts with manual bounds checking or causes issues
         // this.setCollideWorldBounds(true);
@@ -32,7 +37,6 @@ export default class Boss extends Phaser.Physics.Arcade.Sprite {
         });
 
         // Movement
-        this.moveSpeed = 100;
         this.setVelocityToRandomDirection();
     }
 
@@ -113,26 +117,52 @@ export default class Boss extends Phaser.Physics.Arcade.Sprite {
         this.destroy();
     }
 
+    _spawnBullet(angleDeg, speed = 220) {
+        const bullet = this.scene.bossBullets.get(this.x, this.y, 'boss_bullet_effect');
+        if (!bullet) return;
+
+        bullet.setActive(true)
+            .setVisible(true)
+            .setScale(0.1)
+            .setTint(0xff8080);
+
+        bullet.body.setSize(bullet.width * bullet.scaleX, bullet.height * bullet.scaleY);
+        this.scene.physics.velocityFromAngle(angleDeg, speed, bullet.body.velocity);
+
+        this.scene.time.delayedCall(4000, () => {
+            if (bullet.active) bullet.destroy();
+        });
+    }
+
     attack() {
-        if (!this.active) return;
+        if (!this.active || !this.scene.player) return;
 
-        const numBullets = 8;
-        const angleStep = 360 / numBullets;
-        const speed = 200;
+        const pattern = this.attackPatterns[this.patternIndex % this.attackPatterns.length];
+        this.patternIndex++;
 
-        for (let i = 0; i < numBullets; i++) {
-            const angle = Phaser.Math.DegToRad(i * angleStep);
-            const velocity = this.scene.physics.velocityFromAngle(i * angleStep, speed);
+        const baseAngle = Phaser.Math.RadToDeg(
+            Phaser.Math.Angle.Between(this.x, this.y, this.scene.player.x, this.scene.player.y)
+        );
 
-            const bullet = this.scene.bossBullets.get(this.x, this.y, 'boss_bullet_effect');
-            if (bullet) {
-                bullet.setActive(true)
-                    .setVisible(true)
-                    .setScale(0.1)
-                    .setTint(0xff8080); // Tint red to distinguish
-                
-                bullet.body.setSize(bullet.width * bullet.scaleX, bullet.height * bullet.scaleY);
-                bullet.body.setVelocity(velocity.x, velocity.y);
+        if (pattern === 'circle') {
+            const count = 12;
+            const step = 360 / count;
+            for (let i = 0; i < count; i++) {
+                this._spawnBullet(i * step, 200);
+            }
+        } else if (pattern === 'spread') {
+            for (let offset = -30; offset <= 30; offset += 15) {
+                this._spawnBullet(baseAngle + offset, 240);
+            }
+        } else if (pattern === 'aimed') {
+            for (let i = 0; i < 3; i++) {
+                this.scene.time.delayedCall(i * 150, () => {
+                    if (!this.active || !this.scene.player) return;
+                    const angle = Phaser.Math.RadToDeg(
+                        Phaser.Math.Angle.Between(this.x, this.y, this.scene.player.x, this.scene.player.y)
+                    );
+                    this._spawnBullet(angle, 280);
+                });
             }
         }
     }
