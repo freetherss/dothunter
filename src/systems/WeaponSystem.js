@@ -1,8 +1,8 @@
 import Phaser from 'phaser';
-import { weaponStats } from '../config/gameConfig.js';
+import { weaponStats, itemMap } from '../config/gameConfig.js';
 
 /**
- * 플레이어의 무기 공격(총, 마법 지팡이, 검)을 처리하는 시스템
+ * 플레이어의 무기 공격(기본 무기 18종 + 절차적 조합 무기) 및 도트 이펙트를 처리하는 시스템
  */
 export default class WeaponSystem {
     constructor(scene) {
@@ -10,9 +10,132 @@ export default class WeaponSystem {
         this.lastAttackTime = 0;
     }
 
+    /**
+     * 풀링(Object Pool)에서 꺼낸 투사체의 텍스처·물리·커스텀 상태를 깨끗하게 초기화
+     */
+    initBullet(bullet, {
+        texture = 'bullet_effect',
+        frame = undefined,
+        scale = 0.125,
+        bodySize = 16,
+        damage = 1,
+        pierce = false,
+        isHoming = false,
+        tint = null,
+        onHitTraits = null,
+        traitStacks = null,
+        bounce = false,
+        angularVelocity = 0
+    } = {}) {
+        bullet.setActive(true).setVisible(true).setAlpha(1).setRotation(0);
+        if (frame !== undefined) {
+            bullet.setTexture(texture, frame);
+        } else {
+            bullet.setTexture(texture);
+        }
+        bullet.setScale(scale);
+        if (tint !== null && tint !== undefined) {
+            bullet.setTint(tint);
+        } else {
+            bullet.clearTint();
+        }
+        if (bullet.body) {
+            bullet.body.enable = true;
+            bullet.body.setSize(bodySize, bodySize, true);
+            bullet.body.setVelocity(0, 0);
+            bullet.body.setAngularVelocity(angularVelocity);
+            bullet.body.setCollideWorldBounds(Boolean(bounce));
+            bullet.body.setBounce(bounce ? 1 : 0, bounce ? 1 : 0);
+        }
+        bullet.customDamage = damage;
+        bullet.pierce = Boolean(pierce);
+        bullet.isHoming = Boolean(isHoming);
+        bullet.onHitTraits = onHitTraits;
+        bullet.traitStacks = traitStacks;
+        bullet.hitCooldowns = new Map();
+        return bullet;
+    }
+
+    /**
+     * 5단계로 꺾이는 지그재그 2중 발광 번개 연출
+     */
+    drawZigzagLightning(x1, y1, x2, y2, color = 0xffff44) {
+        const scene = this.scene;
+        const segments = 5;
+        const pts = [{ x: x1, y: y1 }];
+        for (let i = 1; i < segments; i++) {
+            const t = i / segments;
+            const jitter = 18;
+            pts.push({
+                x: Phaser.Math.Linear(x1, x2, t) + Phaser.Math.Between(-jitter, jitter),
+                y: Phaser.Math.Linear(y1, y2, t) + Phaser.Math.Between(-jitter, jitter)
+            });
+        }
+        pts.push({ x: x2, y: y2 });
+
+        const g = scene.add.graphics().setDepth(12);
+        // 외곽 글로우
+        g.lineStyle(6, color, 0.45);
+        g.beginPath();
+        g.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
+        g.strokePath();
+        // 내부 흰색 코어
+        g.lineStyle(2, 0xffffff, 1);
+        g.beginPath();
+        g.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
+        g.strokePath();
+
+        scene.tweens.add({
+            targets: g,
+            alpha: 0,
+            duration: 150,
+            onComplete: () => g.destroy()
+        });
+    }
+
+    /**
+     * 팽창하는 충격파 링 + 중심 플래시 폭발 연출 (보스 대상일 때는 가림 방지를 위해 하단 레이어 & 저알파 링 사용)
+     */
+    spawnExplosionFx(x, y, radius = 90, color = 0xff6600, { isBossTarget = false } = {}) {
+        const scene = this.scene;
+        const baseDepth = isBossTarget ? 4 : 11;
+        const flashAlpha = isBossTarget ? 0.16 : 0.35;
+        const ringFillAlpha = isBossTarget ? 0.02 : 0.06;
+        const strokeAlpha = isBossTarget ? 0.65 : 0.9;
+        const strokeWidth = isBossTarget ? 3 : 4;
+
+        const flash = scene.add.circle(x, y, radius * (isBossTarget ? 0.32 : 0.4), 0xffffaa, flashAlpha).setDepth(baseDepth);
+        const ring = scene.add.circle(x, y, radius * 0.25, color, ringFillAlpha)
+            .setStrokeStyle(strokeWidth, color, strokeAlpha)
+            .setDepth(baseDepth + 0.5);
+
+        if (!isBossTarget) {
+            scene.spawnHitParticles?.(x, y, color);
+        }
+
+        scene.tweens.add({
+            targets: flash,
+            scale: isBossTarget ? 1.3 : 1.5,
+            alpha: 0,
+            duration: 140,
+            ease: 'Power2',
+            onComplete: () => flash.destroy()
+        });
+        scene.tweens.add({
+            targets: ring,
+            scale: 4.0,
+            alpha: 0,
+            duration: 200,
+            ease: 'Cubic.easeOut',
+            onComplete: () => ring.destroy()
+        });
+    }
+
     performAttack(pointer) {
         const scene = this.scene;
-        if (scene.gameOver || scene.upgradeSystem?.isChoosing) return;
+        if (scene.gameOver || scene.upgradeSystem?.isChoosing || !scene.player) return;
 
         const now = scene.time.now;
         const weapon = scene.fixedWeapon || scene.weaponInventory[0] || 'gun';
@@ -22,13 +145,20 @@ export default class WeaponSystem {
         if (now - this.lastAttackTime < cooldown) return;
         this.lastAttackTime = now;
 
+        // 초근접(42px 이내) 밀착 몬스터 타격 보정
+        this.hitPointBlankEnemies(
+            isProc ? weapon.damage : (weaponStats[weapon]?.damage ?? 1),
+            isProc ? weapon.traits : null,
+            isProc ? weapon.traitStacks : null
+        );
+
         if (isProc) {
             this.performProceduralAttack(pointer, weapon);
             return;
         }
 
         if (weapon === 'gun') {
-            this.fireBullet(pointer);
+            this.fireBullet(pointer, 550, weaponStats.gun.damage, false, 0xffd700);
             scene.soundManager?.playShoot();
         } else if (weapon === 'magic') {
             this.fireHomingMissile();
@@ -37,16 +167,16 @@ export default class WeaponSystem {
             this.swingSword(pointer);
             scene.soundManager?.playSword();
         } else if (weapon === 'shotgun') {
-            this.fireSpreadBullets(pointer, 5, 10, weaponStats.shotgun.damage);
+            this.fireSpreadBullets(pointer, 5, 10, weaponStats.shotgun.damage, false, itemMap.shotgun.frame);
             scene.soundManager?.playShoot();
         } else if (weapon === 'smg') {
-            this.fireBullet(pointer, 600, weaponStats.smg.damage);
+            this.fireBullet(pointer, 650, weaponStats.smg.damage, false, 0xffee66);
             scene.soundManager?.playShoot();
         } else if (weapon === 'sniper') {
-            this.fireBullet(pointer, 900, weaponStats.sniper.damage, true);
+            this.fireBullet(pointer, 900, weaponStats.sniper.damage, true, 0x66ccff);
             scene.soundManager?.playShoot();
         } else if (weapon === 'boomerang') {
-            this.fireBoomerang(pointer);
+            this.fireBoomerang(pointer, weaponStats.boomerang.damage, itemMap.boomerang.frame);
             scene.soundManager?.playSword();
         } else if (weapon === 'flamethrower') {
             this.fireFlame(pointer);
@@ -80,10 +210,57 @@ export default class WeaponSystem {
             this.fireFlame(pointer);
             this.throwBomb(pointer);
             scene.soundManager?.playShoot();
+        } else if (weapon === 'shuriken') {
+            this.fireSpreadBullets(pointer, 2, 10, weaponStats.shuriken.damage, false, itemMap.shuriken.frame);
+            scene.soundManager?.playSword();
+        } else if (weapon === 'bow') {
+            this.fireBullet(pointer, 580, weaponStats.bow.damage, false, 0xff5577);
+            scene.soundManager?.playMagic();
+        } else if (weapon === 'crossbow') {
+            this.fireBullet(pointer, 820, weaponStats.crossbow.damage, true, 0xddddff);
+            scene.soundManager?.playSword();
+        } else if (weapon === 'axe') {
+            this.fireBoomerang(pointer, weaponStats.axe.damage, itemMap.axe.frame);
+            scene.soundManager?.playSword();
+        } else if (weapon === 'spear') {
+            this.fireBullet(pointer, 680, weaponStats.spear.damage, true, 0x66e0ff);
+            scene.soundManager?.playSword();
+        } else if (weapon === 'hammer') {
+            this.throwBomb(pointer, weaponStats.hammer.damage, 105);
+            scene.soundManager?.playHit();
+        } else if (weapon === 'dagger') {
+            this.fireSpreadBullets(pointer, 2, 8, weaponStats.dagger.damage, false, itemMap.dagger.frame);
+            scene.soundManager?.playSword();
+        } else if (weapon === 'laser_gun') {
+            this.fireBullet(pointer, 950, weaponStats.laser_gun.damage, true, 0x44ffaa);
+            scene.soundManager?.playMagic();
+        } else {
+            this.fireBullet(pointer);
+            scene.soundManager?.playShoot();
         }
     }
 
-    fireSpreadBullets(pointer, count = 3, spreadDeg = 15, damage = 1, pierce = false) {
+    hitPointBlankEnemies(damage = 1, traits = null, traitStacks = null) {
+        const scene = this.scene;
+        if (!scene.player) return;
+        const px = scene.player.x;
+        const py = scene.player.y;
+        const range = 42;
+        scene.enemies?.children?.each(enemy => {
+            if (enemy.active && Phaser.Math.Distance.Between(px, py, enemy.x, enemy.y) <= range) {
+                scene.handleDamage?.(enemy, damage);
+                if (traits) scene.triggerOnHitTraits?.({ onHitTraits: traits, traitStacks, customDamage: damage }, enemy);
+            }
+        });
+        scene.bossGroup?.children?.each(boss => {
+            if (boss.active && Phaser.Math.Distance.Between(px, py, boss.x, boss.y) <= range + 24) {
+                scene.handleDamage?.(boss, damage);
+                if (traits) scene.triggerOnHitTraits?.({ onHitTraits: traits, traitStacks, customDamage: damage }, boss);
+            }
+        });
+    }
+
+    fireSpreadBullets(pointer, count = 3, spreadDeg = 15, damage = 1, pierce = false, weaponFrame = null) {
         const scene = this.scene;
         const baseAngle = Phaser.Math.RadToDeg(
             Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY)
@@ -93,13 +270,29 @@ export default class WeaponSystem {
         for (let i = 0; i < count; i++) {
             const bullet = scene.bullets.get(scene.player.x, scene.player.y);
             if (!bullet) continue;
-            bullet.setActive(true).setVisible(true).setScale(0.125).clearTint();
-            bullet.body.setSize(16, 16);
-            bullet.customDamage = damage;
-            bullet.pierce = pierce;
-            if (pierce) bullet.setTint(0xff4444);
+            if (weaponFrame !== null) {
+                this.initBullet(bullet, {
+                    texture: 'weapon_sprites',
+                    frame: weaponFrame,
+                    scale: 0.9,
+                    bodySize: 20,
+                    damage,
+                    pierce,
+                    angularVelocity: 760
+                });
+            } else {
+                this.initBullet(bullet, {
+                    texture: pierce ? 'fx_bolt' : 'fx_spark',
+                    scale: pierce ? 1.0 : 0.95,
+                    bodySize: 16,
+                    damage,
+                    pierce,
+                    tint: pierce ? 0xff5555 : 0xffdd66,
+                    angularVelocity: pierce ? 0 : 420
+                });
+            }
             const angleDeg = baseAngle + startOffset + i * spreadDeg;
-            bullet.setRotation(Phaser.Math.DegToRad(angleDeg));
+            if (weaponFrame === null) bullet.setRotation(Phaser.Math.DegToRad(angleDeg));
             scene.physics.velocityFromAngle(angleDeg, pierce ? 750 : 520, bullet.body.velocity);
             scene.time.delayedCall(2000, () => {
                 if (bullet.active) bullet.destroy();
@@ -107,15 +300,20 @@ export default class WeaponSystem {
         }
     }
 
-    fireBoomerang(pointer) {
+    fireBoomerang(pointer, customDamage = null, weaponFrame = null) {
         const scene = this.scene;
         const proj = scene.bullets.get(scene.player.x, scene.player.y);
         if (!proj) return;
 
-        proj.setActive(true).setVisible(true).setScale(0.18).setTint(0x66ff66);
-        proj.body.setSize(20, 20);
-        proj.customDamage = weaponStats.boomerang.damage;
-        proj.pierce = true;
+        this.initBullet(proj, {
+            texture: 'weapon_sprites',
+            frame: weaponFrame ?? itemMap.boomerang.frame,
+            scale: 1.15,
+            bodySize: 24,
+            damage: customDamage ?? weaponStats.boomerang.damage,
+            pierce: true,
+            angularVelocity: 840
+        });
 
         const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
         scene.physics.velocityFromRotation(angle, 420, proj.body.velocity);
@@ -135,73 +333,86 @@ export default class WeaponSystem {
         const flame = scene.bullets.get(scene.player.x, scene.player.y);
         if (!flame) return;
 
-        flame.setActive(true).setVisible(true).setScale(0.2).setTint(0xff6600);
-        flame.body.setSize(22, 22);
-        flame.customDamage = weaponStats.flamethrower.damage;
-        flame.pierce = true;
+        this.initBullet(flame, {
+            texture: 'fx_flame',
+            scale: 0.75,
+            bodySize: 20,
+            damage: weaponStats.flamethrower.damage,
+            pierce: true
+        });
 
         const baseAngle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
-        const jitter = Phaser.Math.FloatBetween(-0.2, 0.2);
+        const jitter = Phaser.Math.FloatBetween(-0.22, 0.22);
         scene.physics.velocityFromRotation(baseAngle + jitter, 320, flame.body.velocity);
 
-        scene.time.delayedCall(300, () => {
-            if (flame.active) flame.destroy();
+        scene.tweens.add({
+            targets: flame,
+            scale: 1.65,
+            alpha: 0.2,
+            duration: 300,
+            onComplete: () => { if (flame.active) flame.destroy(); }
         });
     }
 
-    castLightning() {
+    castLightning(customDamage = null, tint = 0xffff44, traits = null, traitStacks = null) {
         const scene = this.scene;
+        const damage = customDamage ?? weaponStats.lightning.damage;
+        const chainStack = traitStacks?.chainLightning || 1;
+        const maxTargets = chainStack >= 2 ? 6 : 3;
         const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()]
-            .filter(t => t.active && Phaser.Math.Distance.Between(scene.player.x, scene.player.y, t.x, t.y) <= 280)
-            .slice(0, 3);
+            .filter(t => t.active && Phaser.Math.Distance.Between(scene.player.x, scene.player.y, t.x, t.y) <= 340)
+            .slice(0, maxTargets);
 
         if (targets.length === 0) return;
 
-        const g = scene.add.graphics().lineStyle(3, 0xffff00, 1);
         for (const target of targets) {
-            g.lineBetween(scene.player.x, scene.player.y, target.x, target.y);
-            scene.handleDamage(target, weaponStats.lightning.damage);
+            this.drawZigzagLightning(scene.player.x, scene.player.y, target.x, target.y, tint ?? 0xffff44);
+            scene.handleDamage(target, damage);
+            if (traits) scene.triggerOnHitTraits?.({ onHitTraits: traits, traitStacks, customDamage: damage }, target);
         }
-        scene.time.delayedCall(120, () => g.destroy());
     }
 
-    throwBomb(pointer) {
+    throwBomb(pointer, customDamage = null, radius = 110, traits = null, traitStacks = null) {
         const scene = this.scene;
-        const bomb = scene.add.circle(scene.player.x, scene.player.y, 10, 0xaa44ff);
+        const damage = customDamage ?? weaponStats.bomb.damage;
+        const bomb = scene.add.sprite(scene.player.x, scene.player.y, 'fx_orb').setScale(1.1).setTint(0xff6633).setDepth(8);
         scene.physics.add.existing(bomb);
+        bomb.body.setAngularVelocity(500);
         const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
         scene.physics.velocityFromRotation(angle, 300, bomb.body.velocity);
 
-        scene.time.delayedCall(700, () => {
+        scene.time.delayedCall(650, () => {
             if (!bomb.active) return;
             const bx = bomb.x;
             const by = bomb.y;
             bomb.destroy();
 
-            const blast = scene.add.circle(bx, by, 110, 0xff5500, 0.45);
-            scene.time.delayedCall(150, () => blast.destroy());
-            scene.spawnHitParticles(bx, by, 0xff5500);
+            this.spawnExplosionFx(bx, by, radius, 0xff5500);
 
             const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
             for (const target of targets) {
-                if (Phaser.Math.Distance.Between(bx, by, target.x, target.y) <= 110) {
-                    scene.handleDamage(target, weaponStats.bomb.damage);
+                if (Phaser.Math.Distance.Between(bx, by, target.x, target.y) <= radius) {
+                    scene.handleDamage(target, damage);
+                    if (traits) scene.triggerOnHitTraits?.({ onHitTraits: traits, traitStacks, customDamage: damage }, target);
                 }
             }
         });
     }
 
-    fireBullet(pointer, speed = 500, damage = null, pierce = false) {
+    fireBullet(pointer, speed = 500, damage = null, pierce = false, tint = null) {
         const scene = this.scene;
         const bullet = scene.bullets.get(scene.player.x, scene.player.y);
         if (!bullet) return;
 
-        bullet.setActive(true).setVisible(true).clearTint();
-        bullet.setScale(0.125);
-        bullet.body.setSize(16, 16);
-        bullet.customDamage = damage ?? weaponStats.gun.damage;
-        bullet.pierce = pierce;
-        if (pierce) bullet.setTint(0xff4444);
+        this.initBullet(bullet, {
+            texture: pierce ? 'fx_bolt' : 'fx_spark',
+            scale: pierce ? 1.15 : 1.0,
+            bodySize: 16,
+            damage: damage ?? weaponStats.gun.damage,
+            pierce,
+            tint: tint ?? (pierce ? 0x66e0ff : 0xffee88),
+            angularVelocity: pierce ? 0 : 480
+        });
 
         const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
         bullet.setRotation(angle);
@@ -218,8 +429,8 @@ export default class WeaponSystem {
         if (!missile) return;
 
         missile.setActive(true).setVisible(true);
-        missile.setScale(0.125);
-        missile.body.setSize(16, 16);
+        missile.setTexture('fx_orb').setScale(0.95).setTint(0xaa88ff);
+        missile.body.setSize(16, 16, true);
 
         const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
         let closestTarget = null;
@@ -244,50 +455,161 @@ export default class WeaponSystem {
         });
     }
 
-    swingSword(pointer, customDamage = null, hitRadius = 80) {
+    swingSword(pointer, customDamage = null, waveScale = 1.15, traits = null, waveCount = 1, tint = 0x66eeff, traitStacks = null) {
         const scene = this.scene;
-        const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
-        const swordDistance = 50;
-        const swordX = scene.player.x + Math.cos(angle) * swordDistance;
-        const swordY = scene.player.y + Math.sin(angle) * swordDistance;
-
-        const swordSlash = scene.add.sprite(swordX, swordY, 'sword_effect').setScale(0.25).setRotation(angle);
-        scene.time.delayedCall(150, () => swordSlash.destroy());
-
+        const baseAngle = Phaser.Math.RadToDeg(
+            Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY)
+        );
         const swordDamage = customDamage ?? weaponStats.sword.damage;
-        const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
+        const spreadDeg = 18;
+        const startOffset = -((waveCount - 1) * spreadDeg) / 2;
 
-        for (const target of targets) {
-            const dist = Phaser.Math.Distance.Between(swordX, swordY, target.x, target.y);
-            if (dist <= hitRadius) {
-                scene.handleDamage(target, swordDamage);
-            }
+        for (let i = 0; i < waveCount; i++) {
+            const wave = scene.bullets.get(scene.player.x, scene.player.y);
+            if (!wave) continue;
+
+            const scale = typeof waveScale === 'number' && waveScale > 5 ? (waveScale >= 120 ? 1.6 : 1.15) : waveScale;
+            this.initBullet(wave, {
+                texture: 'fx_slash_wave',
+                scale,
+                bodySize: Math.round(44 * scale),
+                damage: swordDamage,
+                pierce: true,
+                tint,
+                onHitTraits: traits,
+                traitStacks
+            });
+
+            const angleDeg = baseAngle + startOffset + i * spreadDeg;
+            wave.setRotation(Phaser.Math.DegToRad(angleDeg));
+            scene.physics.velocityFromAngle(angleDeg, 520, wave.body.velocity);
+
+            scene.tweens.add({
+                targets: wave,
+                scaleX: scale * 1.25,
+                scaleY: scale * 1.35,
+                alpha: 0.15,
+                duration: 620,
+                ease: 'Quad.easeOut',
+                onComplete: () => { if (wave.active) wave.destroy(); }
+            });
         }
     }
 
     performProceduralAttack(pointer, weapon) {
         const scene = this.scene;
         const traits = new Set(weapon.traits || []);
-        const count = traits.has('chaosSpread') ? Phaser.Math.Between(3, 6) : (weapon.baseForm === 'spread' ? 4 : 1);
-        const isGiant = traits.has('giant');
-        const scale = isGiant ? 0.24 : 0.14;
+        const stacks = weapon.traitStacks || {};
+        const chaosStack = stacks.chaosSpread || (traits.has('chaosSpread') ? 1 : 0);
+        const giantStack = stacks.giant || (traits.has('giant') ? 1 : 0);
+        const isGiant = giantStack >= 1;
+        const giantBoost = giantStack >= 2 ? 1.35 : 1.0;
         const pierce = traits.has('pierce');
         const isHoming = traits.has('homing');
 
+        const baseSpreadCount = chaosStack >= 2
+            ? Phaser.Math.Between(5, 8)
+            : (chaosStack === 1 ? Phaser.Math.Between(3, 6) : (weapon.baseForm === 'spread' ? 4 : 1));
+        const count = baseSpreadCount;
+
         if (weapon.baseForm === 'lightning') {
-            this.castLightning(weapon.damage, weapon.tint);
+            this.castLightning(weapon.damage, weapon.tint, weapon.traits, stacks);
             scene.soundManager?.playMagic();
             return;
         }
 
         if (weapon.baseForm === 'sword') {
-            this.swingSword(pointer, weapon.damage, isGiant ? 130 : 85);
+            const waveCount = chaosStack >= 2 ? 5 : (chaosStack === 1 ? 3 : 1);
+            this.swingSword(pointer, weapon.damage, (isGiant ? 1.65 : 1.2) * giantBoost, weapon.traits, waveCount, weapon.tint, stacks);
             scene.soundManager?.playSword();
-            if (!traits.has('chaosSpread')) return;
+            return;
         }
 
         if (weapon.baseForm === 'bomb') {
-            this.throwBomb(pointer, weapon.damage, isGiant ? 160 : 110);
+            const explodeBonus = (stacks.explodeOnHit || 0) >= 2 ? 1.4 : 1.0;
+            this.throwBomb(pointer, weapon.damage, Math.round((isGiant ? 160 : 110) * giantBoost * explodeBonus), weapon.traits, stacks);
+            scene.soundManager?.playShoot();
+            return;
+        }
+
+        if (weapon.baseForm === 'orbit') {
+            const orbitCount = chaosStack >= 2 ? 6 : (chaosStack === 1 ? 4 : 2);
+            for (let i = 0; i < orbitCount; i++) {
+                const orb = scene.bullets.get(scene.player.x, scene.player.y);
+                if (!orb) continue;
+                this.initBullet(orb, {
+                    texture: weapon.frame !== undefined ? 'weapon_sprites' : 'fx_orb',
+                    frame: weapon.frame,
+                    scale: (isGiant ? 1.55 : 1.1) * giantBoost,
+                    bodySize: Math.round(22 * giantBoost),
+                    damage: weapon.damage,
+                    pierce: true,
+                    tint: weapon.tint,
+                    onHitTraits: weapon.traits,
+                    traitStacks: stacks,
+                    angularVelocity: 540
+                });
+                const startAngle = (Math.PI * 2 / orbitCount) * i;
+                const radius = Math.round((isGiant ? 115 : 80) * giantBoost);
+                const evt = scene.time.addEvent({
+                    delay: 16,
+                    repeat: 110,
+                    callback: () => {
+                        if (!orb.active || !scene.player) { evt.remove(); return; }
+                        const a = startAngle + evt.getRepeatCount() * -0.14;
+                        orb.setPosition(scene.player.x + Math.cos(a) * radius, scene.player.y + Math.sin(a) * radius);
+                    }
+                });
+                scene.time.delayedCall(1800, () => {
+                    evt.remove();
+                    if (orb.active) orb.destroy();
+                });
+            }
+            scene.soundManager?.playMagic();
+            return;
+        }
+
+        if (weapon.baseForm === 'laser') {
+            const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
+            const length = giantStack >= 2 ? 900 : (isGiant ? 750 : 550);
+            const endX = scene.player.x + Math.cos(angle) * length;
+            const endY = scene.player.y + Math.sin(angle) * length;
+            const color = weapon.tint || 0x00ffff;
+
+            const gfx = scene.add.graphics().setDepth(12);
+            gfx.lineStyle(Math.round((isGiant ? 22 : 14) * giantBoost), color, 0.35);
+            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+            gfx.lineStyle(Math.round((isGiant ? 12 : 7) * giantBoost), color, 0.85);
+            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+            gfx.lineStyle(Math.round((isGiant ? 5 : 3) * giantBoost), 0xffffff, 1);
+            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+
+            const muzzle = scene.add.circle(scene.player.x + Math.cos(angle) * 20, scene.player.y + Math.sin(angle) * 20, Math.round((isGiant ? 18 : 12) * giantBoost), 0xffffff, 0.9).setDepth(13);
+            scene.tweens.add({
+                targets: [gfx, muzzle],
+                alpha: 0,
+                duration: 160,
+                onComplete: () => { gfx.destroy(); muzzle.destroy(); }
+            });
+
+            const line = new Phaser.Geom.Line(scene.player.x, scene.player.y, endX, endY);
+            const hitRadius = Math.round((isGiant ? 34 : 24) * giantBoost);
+            scene.enemies?.children?.each(enemy => {
+                if (!enemy.active) return;
+                const circle = new Phaser.Geom.Circle(enemy.x, enemy.y, hitRadius);
+                if (Phaser.Geom.Intersects.LineToCircle(line, circle)) {
+                    scene.handleDamage?.(enemy, weapon.damage);
+                    scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: weapon.damage }, enemy);
+                }
+            });
+            scene.bossGroup?.children?.each(boss => {
+                if (!boss.active) return;
+                const bossCircle = new Phaser.Geom.Circle(boss.x, boss.y, hitRadius + 28);
+                if (Phaser.Geom.Intersects.LineToCircle(line, bossCircle)) {
+                    scene.handleDamage?.(boss, weapon.damage);
+                    scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: weapon.damage }, boss);
+                }
+            });
             scene.soundManager?.playShoot();
             return;
         }
@@ -300,20 +622,47 @@ export default class WeaponSystem {
             const bullet = scene.bullets.get(scene.player.x, scene.player.y);
             if (!bullet) continue;
 
-            bullet.setActive(true).setVisible(true).setScale(scale).setTint(weapon.tint);
-            bullet.body.setSize(18, 18);
-            bullet.customDamage = weapon.damage;
-            bullet.pierce = pierce;
-            bullet.isHoming = isHoming;
-            bullet.onHitTraits = weapon.traits;
+            const isBoomerang = weapon.baseForm === 'boomerang';
+            const isFlame = weapon.baseForm === 'flame';
+
+            let tex = pierce ? 'fx_bolt' : 'fx_spark';
+            let frm = undefined;
+            let scl = (isGiant ? 1.55 : 1.05) * giantBoost;
+            let angVel = pierce ? 0 : 480;
+
+            if (isBoomerang && weapon.frame !== undefined) {
+                tex = 'weapon_sprites';
+                frm = weapon.frame;
+                scl = (isGiant ? 1.65 : 1.15) * giantBoost;
+                angVel = 840;
+            } else if (isFlame) {
+                tex = 'fx_flame';
+                scl = (isGiant ? 1.3 : 0.85) * giantBoost;
+                angVel = 0;
+            }
+
+            this.initBullet(bullet, {
+                texture: tex,
+                frame: frm,
+                scale: scl,
+                bodySize: Math.round((isGiant ? 26 : 18) * giantBoost),
+                damage: weapon.damage,
+                pierce,
+                isHoming,
+                tint: isFlame ? null : weapon.tint,
+                onHitTraits: weapon.traits,
+                traitStacks: stacks,
+                bounce: traits.has('bounce'),
+                angularVelocity: angVel
+            });
 
             const spread = traits.has('chaosSpread') ? Phaser.Math.Between(-45, 45) : (i - (count - 1) / 2) * 14;
             const angleDeg = baseAngle + spread;
-            bullet.setRotation(Phaser.Math.DegToRad(angleDeg));
-            const speed = weapon.baseForm === 'flame' ? 320 : 480;
+            if (!isBoomerang) bullet.setRotation(Phaser.Math.DegToRad(angleDeg));
+            const speed = isFlame ? 320 : 480;
             scene.physics.velocityFromAngle(angleDeg, speed, bullet.body.velocity);
 
-            if (weapon.baseForm === 'boomerang') {
+            if (isBoomerang) {
                 scene.time.delayedCall(380, () => {
                     if (!bullet.active || !scene.player) return;
                     const ret = Phaser.Math.Angle.Between(bullet.x, bullet.y, scene.player.x, scene.player.y);
@@ -321,9 +670,19 @@ export default class WeaponSystem {
                 });
             }
 
-            scene.time.delayedCall(weapon.baseForm === 'flame' ? 350 : 1800, () => {
-                if (bullet.active) bullet.destroy();
-            });
+            if (isFlame) {
+                scene.tweens.add({
+                    targets: bullet,
+                    scale: scl * 1.8,
+                    alpha: 0.2,
+                    duration: 350,
+                    onComplete: () => { if (bullet.active) bullet.destroy(); }
+                });
+            } else {
+                scene.time.delayedCall(1800, () => {
+                    if (bullet.active) bullet.destroy();
+                });
+            }
         }
         scene.soundManager?.playShoot();
     }
@@ -338,12 +697,24 @@ export default class WeaponSystem {
             }
         });
         const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
+        if (targets.length === 0) return;
+
         scene.bullets.children.each(b => {
-            if (b.active && b.isHoming && targets.length > 0) {
-                const nearest = targets[0];
-                const angle = Phaser.Math.Angle.Between(b.x, b.y, nearest.x, nearest.y);
-                b.setRotation(angle);
-                scene.physics.velocityFromRotation(angle, 380, b.body.velocity);
+            if (b.active && b.isHoming) {
+                let nearest = null;
+                let minDist = Infinity;
+                for (const t of targets) {
+                    const d = Phaser.Math.Distance.Between(b.x, b.y, t.x, t.y);
+                    if (d < minDist) {
+                        minDist = d;
+                        nearest = t;
+                    }
+                }
+                if (nearest) {
+                    const angle = Phaser.Math.Angle.Between(b.x, b.y, nearest.x, nearest.y);
+                    b.setRotation(angle);
+                    scene.physics.velocityFromRotation(angle, 380, b.body.velocity);
+                }
             }
         });
     }
