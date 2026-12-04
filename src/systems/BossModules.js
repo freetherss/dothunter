@@ -83,7 +83,8 @@ export const BOSS_MODULES = {
         label: '폭격장판',
         execute(boss, scene, isEnraged) {
             if (!boss.active || !scene.player) return;
-            const cam = scene.cameras.main;
+            const maxW = scene.worldWidth || scene.cameras.main.width;
+            const maxH = scene.worldHeight || scene.cameras.main.height;
             const count = isEnraged ? 6 : 4;
             const radius = isEnraged ? 66 : 56;
             const warnMs = isEnraged ? 740 : 880;
@@ -91,11 +92,11 @@ export const BOSS_MODULES = {
             const zones = [];
             for (let i = 0; i < count; i++) {
                 const tx = i === 0
-                    ? Phaser.Math.Clamp(scene.player.x, 60, cam.width - 60)
-                    : Phaser.Math.Between(70, cam.width - 70);
+                    ? Phaser.Math.Clamp(scene.player.x, 60, maxW - 60)
+                    : Phaser.Math.Clamp(scene.player.x + Phaser.Math.Between(-260, 260), 70, maxW - 70);
                 const ty = i === 0
-                    ? Phaser.Math.Clamp(scene.player.y, 70, cam.height - 90)
-                    : Phaser.Math.Between(80, cam.height - 100);
+                    ? Phaser.Math.Clamp(scene.player.y, 70, maxH - 90)
+                    : Phaser.Math.Clamp(scene.player.y + Phaser.Math.Between(-200, 200), 80, maxH - 100);
 
                 const outer = boss.registerTelegraph(
                     scene.add.circle(tx, ty, radius, 0xff2222, 0.14).setStrokeStyle(3, 0xff3344, 0.9).setDepth(8)
@@ -270,13 +271,15 @@ export const BOSS_MODULES = {
             const stageTypes = scene.stageManager?.activeConfig?.monsterTypes || ['green-slime', 'tiny-goblin'];
             const hpMult = scene.stageManager?.activeConfig?.hpMultiplier || 1;
 
+            const maxW = scene.worldWidth || scene.cameras.main.width;
+            const maxH = scene.worldHeight || scene.cameras.main.height;
             for (let i = 0; i < maxToSpawn; i++) {
                 if (scene.enemies.getLength() >= scene.enemies.maxSize) break;
                 const key = Phaser.Utils.Array.GetRandom(stageTypes);
                 const base = monsterStats[key] || { hp: 35, score: 15, moveSpeed: 105, aiType: 'chase', scale: 1.35 };
                 const angle = (Math.PI * 2 / maxToSpawn) * i;
-                const sx = Phaser.Math.Clamp(boss.x + Math.cos(angle) * 90, 40, scene.cameras.main.width - 40);
-                const sy = Phaser.Math.Clamp(boss.y + Math.sin(angle) * 90, 50, scene.cameras.main.height - 60);
+                const sx = Phaser.Math.Clamp(boss.x + Math.cos(angle) * 90, 40, maxW - 40);
+                const sy = Phaser.Math.Clamp(boss.y + Math.sin(angle) * 90, 50, maxH - 60);
                 const minion = new Enemy(scene, sx, sy, key, { ...base, hp: Math.ceil(base.hp * hpMult * 0.7) });
                 scene.enemies.add(minion);
             }

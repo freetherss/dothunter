@@ -201,10 +201,19 @@ export default class Boss extends Phaser.Physics.Arcade.Sprite {
             this.flipX = false;
         }
 
-        const worldWidth = this.scene.cameras.main.width;
-        const worldHeight = this.scene.cameras.main.height;
+        const worldWidth = this.scene.worldWidth || this.scene.cameras.main.width;
+        const worldHeight = this.scene.worldHeight || this.scene.cameras.main.height;
         const bodyWidth = this.body.width;
         const bodyHeight = this.body.height;
+
+        // 넓은 오픈맵에서 보스가 플레이어와 너무 멀어지면(420px+) 플레이어 방향으로 자동 추격
+        if (this.scene.player?.active && !this.isPhaseTransitioning && this.currentState === this.states.MOVE) {
+            const distToPlayer = Phaser.Math.Distance.Between(this.x, this.y, this.scene.player.x, this.scene.player.y);
+            if (distToPlayer > 420) {
+                const chaseAngle = Phaser.Math.Angle.Between(this.x, this.y, this.scene.player.x, this.scene.player.y);
+                this.scene.physics.velocityFromRotation(chaseAngle, this.moveSpeed * 1.25, this.body.velocity);
+            }
+        }
 
         if (this.body.x < 0) {
             this.body.x = 0;

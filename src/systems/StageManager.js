@@ -5,83 +5,163 @@ import Enemy from '../sprites/Enemy.js';
 import Boss from '../sprites/Boss.js';
 
 /**
- * 스테이지 진행, 타이머, 몬스터/보스 스폰을 관리하는 매니저
+ * 뱀파이어 서바이버형 시간 생존(90초 3웨이브) + 뷰포트 외곽 무한 젠 + 보스 출현 시 잡몹 전멸 집중 매니저
  */
 export default class StageManager {
     constructor(scene) {
         this.scene = scene;
         this.currentStage = 1;
-        this.subStage = 1;
+        this.waveNumber = 1;
+        this.survivalDuration = 90;
         this.stageKills = 0;
-        this.stageTimer = 0;
+        this.totalKills = 0;
+        this.stageTimer = this.survivalDuration;
         this.isBossStage = false;
         this.stageTimerEvent = null;
         this.monsterSpawnTimerEvent = null;
+        this.relocateTimerEvent = null;
     }
 
     getStageConfig(stageNumber) {
         if (stageConfig[stageNumber]) {
             return stageConfig[stageNumber];
         }
-        // 스테이지 6 이상: 기존 1~5 테마의 배경, 몬스터, 보스를 무작위로 섞는 무한 랜덤 스테이지
         const bgKeys = ['bg_grass', 'bg_beach', 'bg_lava', 'game_bg', 'bg_diamond'];
-        const allMonsters = Object.keys(monsterStats);
+        const allMonsters = Object.keys(monsterStats).filter(k => monsterStats[k].scale);
         const allBosses = Object.keys(bossStats);
         const hpScale = 1 + (stageNumber - 5) * 0.25;
 
         return {
-            themeName: `무한 랜덤 ${stageNumber}`,
+            themeName: `무한 심연 ${stageNumber}`,
             bgKey: Phaser.Utils.Array.GetRandom(bgKeys),
-            killTarget: 200 + (stageNumber - 5) * 35,
-            timeLimit: 200,
-            monsterSpawnRate: Math.max(360, 500 - (stageNumber - 5) * 25),
+            killTarget: 0,
+            timeLimit: this.survivalDuration,
+            monsterSpawnRate: Math.max(320, 480 - (stageNumber - 5) * 25),
             spawnBatch: Math.min(12, 7 + (stageNumber - 5)),
-            monsterTypes: Phaser.Utils.Array.Shuffle([...allMonsters]).slice(0, Phaser.Math.Between(3, 5)),
+            monsterTypes: Phaser.Utils.Array.Shuffle([...allMonsters]).slice(0, Phaser.Math.Between(4, 6)),
             bossKey: Phaser.Utils.Array.GetRandom(allBosses),
             hpMultiplier: hpScale
         };
     }
 
-    startStage(stageNumber, subStage = 1) {
+    startStage(stageNumber) {
         const scene = this.scene;
         this.currentStage = stageNumber;
-        this.subStage = subStage;
+        this.waveNumber = 1;
         this.stageKills = 0;
         this.isBossStage = false;
 
-        // 서브 스테이지 1일 때만 메인 스테이지 설정(배경 포함)을 새로 가져옴 -> 한 스테이지당 배경 1개 유지
-        if (subStage === 1 || !this.activeConfig) {
-            this.activeConfig = this.getStageConfig(stageNumber);
-            if (scene.bgImage && this.activeConfig.bgKey) {
-                scene.bgImage.setTexture(this.activeConfig.bgKey);
-            }
+        this.activeConfig = this.getStageConfig(stageNumber);
+        if (scene.bgImage && this.activeConfig.bgKey) {
+            scene.bgImage.setTexture(this.activeConfig.bgKey);
         }
 
-        const config = this.activeConfig;
-        this.currentKillTarget = config.killTarget + (subStage - 1) * 20;
-        this.stageTimer = config.timeLimit;
+        this.stageTimer = this.survivalDuration;
         this.clearTimers();
 
+        scene.showCenterToast?.(
+            `CHAPTER ${stageNumber}: ${this.activeConfig.themeName} — 90초 생존 시작!`,
+            '#38bdf8'
+        );
+
+        // 1초 생존 카운트다운 + 30초마다 Wave 1 -> 2 -> 3 가속 -> 0초 도달 시 보스전
         this.stageTimerEvent = scene.time.addEvent({
             delay: 1000,
             callback: () => {
+                if (scene.gameOver || this.isBossStage) return;
                 this.stageTimer--;
+
+                if (this.stageTimer === 60 && this.waveNumber < 2) {
+                    this.waveNumber = 2;
+                    this._applyWaveSpawnTimer();
+                    scene.showCenterToast?.('⚠ WAVE 2/3 — 몬스터 무리 가속!', '#fbbf24');
+                } else if (this.stageTimer === 30 && this.waveNumber < 3) {
+                    this.waveNumber = 3;
+                    this._applyWaveSpawnTimer();
+                    scene.showCenterToast?.('🔥 WAVE 3/3 — 최종 맹공! 곧 보스 출현!', '#f97316');
+                }
+
                 this.syncUI();
                 if (this.stageTimer <= 0) {
-                    this.handleStageTimeUp();
+                    this.startBossStage();
                 }
             },
             loop: true
         });
 
-        const spawnRate = Math.max(350, config.monsterSpawnRate - (subStage - 1) * 50);
+        this._applyWaveSpawnTimer();
+
+        // 넓은 맵에서 플레이어와 멀어진 일반 몬스터를 뷰포트 외곽으로 재배치
+        this.relocateTimerEvent = scene.time.addEvent({
+            delay: 1500,
+            callback: () => this.relocateFarEnemies(),
+            loop: true
+        });
+
+        this.syncUI();
+    }
+
+    _applyWaveSpawnTimer() {
+        const scene = this.scene;
+        if (this.monsterSpawnTimerEvent) {
+            this.monsterSpawnTimerEvent.remove(false);
+            this.monsterSpawnTimerEvent = null;
+        }
+        const config = this.activeConfig || this.getStageConfig(this.currentStage);
+        const waveRateMult = this.waveNumber === 3 ? 0.65 : (this.waveNumber === 2 ? 0.8 : 1.0);
+        const spawnRate = Math.max(280, Math.round((config.monsterSpawnRate || 750) * waveRateMult));
+
         this.monsterSpawnTimerEvent = scene.time.addEvent({
             delay: spawnRate,
             callback: () => this.spawnEnemy(),
             loop: true
         });
+    }
 
-        this.syncUI();
+    /**
+     * 카메라 뷰포트(worldView) 바로 바깥 링에서 월드 경계 내 유효 스폰 좌표 반환
+     */
+    _getOuterRingSpawnPos() {
+        const scene = this.scene;
+        const view = scene.cameras.main.worldView;
+        const maxW = scene.worldWidth || scene.cameras.main.width;
+        const maxH = scene.worldHeight || scene.cameras.main.height;
+        const pad = Phaser.Math.Between(45, 100);
+        const side = Phaser.Math.Between(0, 3);
+
+        let x, y;
+        if (side === 0) {
+            x = Phaser.Math.Between(view.left - pad, view.right + pad);
+            y = view.top - pad;
+        } else if (side === 1) {
+            x = view.right + pad;
+            y = Phaser.Math.Between(view.top - pad, view.bottom + pad);
+        } else if (side === 2) {
+            x = Phaser.Math.Between(view.left - pad, view.right + pad);
+            y = view.bottom + pad;
+        } else {
+            x = view.left - pad;
+            y = Phaser.Math.Between(view.top - pad, view.bottom + pad);
+        }
+
+        // 월드 벽면에 겹치면 플레이어 반대편으로 보정
+        x = Phaser.Math.Clamp(x, 36, maxW - 36);
+        y = Phaser.Math.Clamp(y, 36, maxH - 36);
+        return { x, y };
+    }
+
+    relocateFarEnemies() {
+        const scene = this.scene;
+        if (scene.gameOver || this.isBossStage || !scene.player?.active) return;
+
+        scene.enemies.children.each(enemy => {
+            if (!enemy.active) return;
+            const dist = Phaser.Math.Distance.Between(enemy.x, enemy.y, scene.player.x, scene.player.y);
+            if (dist > 760) {
+                const pos = this._getOuterRingSpawnPos();
+                enemy.setPosition(pos.x, pos.y);
+            }
+        });
     }
 
     spawnEnemy() {
@@ -91,24 +171,18 @@ export default class StageManager {
         const config = this.activeConfig || this.getStageConfig(this.currentStage);
         if (!config) return;
 
-        const batchCount = (config.spawnBatch || 3) + Math.max(0, this.subStage - 1);
-        const cam = scene.cameras.main;
-        const subHpMult = 1 + Math.max(0, this.subStage - 1) * 0.28;
-        const hpMult = (config.hpMultiplier || 1) * subHpMult;
+        const waveBatchBonus = (this.waveNumber - 1) * 2;
+        const batchCount = (config.spawnBatch || 3) + waveBatchBonus;
+        const waveHpMult = 1 + (this.waveNumber - 1) * 0.25;
+        const hpMult = (config.hpMultiplier || 1) * waveHpMult;
 
         for (let i = 0; i < batchCount; i++) {
             if (scene.enemies.getLength() >= scene.enemies.maxSize) break;
 
             const monsterKey = Phaser.Utils.Array.GetRandom(config.monsterTypes);
-            const baseStats = monsterStats[monsterKey] || { hp: 1, score: 10, moveSpeed: 100, aiType: 'chase' };
+            const baseStats = monsterStats[monsterKey] || { hp: 16, score: 10, moveSpeed: 100, aiType: 'chase', scale: 1.35 };
             const stats = { ...baseStats, hp: Math.ceil(baseStats.hp * hpMult) };
-
-            const side = Phaser.Math.Between(0, 3);
-            let x, y;
-            if (side === 0) { x = Phaser.Math.Between(0, cam.width); y = -Phaser.Math.Between(20, 60); }
-            else if (side === 1) { x = cam.width + Phaser.Math.Between(20, 60); y = Phaser.Math.Between(0, cam.height); }
-            else if (side === 2) { x = Phaser.Math.Between(0, cam.width); y = cam.height + Phaser.Math.Between(20, 60); }
-            else { x = -Phaser.Math.Between(20, 60); y = Phaser.Math.Between(0, cam.height); }
+            const { x, y } = this._getOuterRingSpawnPos();
 
             const enemy = new Enemy(scene, x, y, monsterKey, stats);
             scene.enemies.add(enemy);
@@ -118,11 +192,11 @@ export default class StageManager {
     onEnemyKilled() {
         if (this.isBossStage) return;
         this.stageKills++;
+        this.totalKills++;
         if (this.stageKills > 0 && this.stageKills % 45 === 0) {
             this.spawnGoldenMimic();
         }
         this.syncUI();
-        this.checkStageCompletion();
     }
 
     /**
@@ -166,7 +240,6 @@ export default class StageManager {
         const scene = this.scene;
         if (scene.gameOver || this.isBossStage) return;
 
-        const cam = scene.cameras.main;
         const config = this.activeConfig || this.getStageConfig(this.currentStage);
         const hpMult = config?.hpMultiplier || 1;
         const stats = {
@@ -177,10 +250,7 @@ export default class StageManager {
             scale: 1.65
         };
 
-        const side = Phaser.Math.Between(0, 1);
-        const x = side === 0 ? 30 : cam.width - 30;
-        const y = Phaser.Math.Between(80, cam.height - 80);
-
+        const { x, y } = this._getOuterRingSpawnPos();
         const mimic = new Enemy(scene, x, y, 'mimic-chest', stats);
         mimic.setTint(0xffd700);
         mimic.isGoldenMimic = true;
@@ -205,50 +275,33 @@ export default class StageManager {
         });
 
         scene.soundManager?.playFanfare();
-        scene.showCenterToast?.('★ 황금 미믹 출현! 처치 시 무기 3개 잭팟! ★', '#ffd700');
-    }
-
-    checkStageCompletion() {
-        if (this.stageKills >= (this.currentKillTarget || 10)) {
-            this.advanceSubStage();
-        }
-    }
-
-    advanceSubStage() {
-        const scene = this.scene;
-        this.clearTimers();
-        scene.enemies.clear(true, true);
-        scene.clearItemDrops();
-
-        if (this.subStage < 4) {
-            this.startStage(this.currentStage, this.subStage + 1);
-        } else {
-            this.subStage = 5;
-            this.startBossStage();
-        }
+        scene.showCenterToast?.('★ 황금 미믹 출현! 처치 시 희귀+ 무기 3개 잭팟! ★', '#ffd700');
     }
 
     onBossKilled(bossX = null, bossY = null) {
         const scene = this.scene;
         this.clearTimers();
         scene.bossBullets.clear(true, true);
+        scene.enemies.clear(true, true);
         scene.uiManager.showBossHealthBar(false);
 
-        const dropX = bossX ?? scene.player?.x ?? scene.cameras.main.width / 2;
-        const dropY = bossY ?? scene.player?.y ?? scene.cameras.main.height / 2;
-        scene.spawnJackpotWeaponBurst?.(dropX, dropY, 3, true);
+        const dropX = bossX ?? scene.player?.x ?? (scene.worldWidth || 800) / 2;
+        const dropY = bossY ?? scene.player?.y ?? (scene.worldHeight || 600) / 2;
+        scene.spawnJackpotWeaponBurst?.(dropX, dropY, 3, true, 'rare');
         scene.soundManager?.playJackpot();
         scene.cameras.main.shake(220, 0.012);
 
-        const toast = scene.add.text(scene.cameras.main.width / 2, scene.cameras.main.height / 2 - 60,
-            `STAGE ${this.currentStage} CLEAR! (보스 잭팟 드랍!)`,
-            { fontSize: '30px', fill: '#00ff88', fontStyle: 'bold', backgroundColor: '#111111', padding: { x: 16, y: 8 } }
-        ).setOrigin(0.5).setDepth(20);
+        const cam = scene.cameras.main;
+        const toast = scene.add.text(cam.width / 2, cam.height / 2 - 60,
+            `CHAPTER ${this.currentStage} CLEAR! (보스 잭팟 드랍!)`,
+            { fontSize: '28px', fill: '#00ff88', fontStyle: 'bold', backgroundColor: '#111111', padding: { x: 16, y: 8 } }
+        ).setOrigin(0.5).setDepth(20).setScrollFactor(0);
 
         scene.time.delayedCall(3200, () => {
             toast.destroy();
             if (!scene.gameOver) {
-                this.startStage(this.currentStage + 1, 1);
+                const nextStage = typeof this.currentStage === 'number' ? this.currentStage + 1 : 2;
+                this.startStage(nextStage);
             }
         });
     }
@@ -257,6 +310,8 @@ export default class StageManager {
         const scene = this.scene;
         this.isBossStage = true;
         this.clearTimers();
+
+        // 보스 출현 시 화면/필드의 일반 몬스터를 모두 정리하고 보스전에 집중
         scene.enemies.clear(true, true);
 
         const config = this.activeConfig || this.getStageConfig(this.currentStage);
@@ -291,7 +346,6 @@ export default class StageManager {
             bossData = { ...baseBoss, hp: Math.ceil(baseBoss.hp * hpMult) };
         }
 
-        // 플레이어 현재 추정 DPS 기반 동적 보스 HP 보정 (일반 빌드 30~40초, 초고화력 빌드도 최소 20초+ 보장)
         const targetSecondsMap = { 1: 28, 2: 32, 3: 35, 4: 38, 5: 42 };
         const targetSec = typeof this.currentStage === 'number'
             ? (targetSecondsMap[this.currentStage] || 45)
@@ -303,11 +357,23 @@ export default class StageManager {
             hp: Math.max(bossData.hp, dynamicHp)
         };
 
-        const boss = new Boss(scene, scene.cameras.main.width / 2, 110, 'boss_sprites', bossData);
+        // 플레이어 바로 위쪽(화면 안)에 보스 등장
+        const maxW = scene.worldWidth || scene.cameras.main.width;
+        const maxH = scene.worldHeight || scene.cameras.main.height;
+        const px = scene.player?.x ?? maxW / 2;
+        const py = scene.player?.y ?? maxH / 2;
+        const bossX = Phaser.Math.Clamp(px, 140, maxW - 140);
+        const bossY = py > 300 ? py - 220 : Math.min(maxH - 140, py + 220);
+
+        const boss = new Boss(scene, bossX, bossY, 'boss_sprites', bossData);
         scene.bossGroup.add(boss);
 
         const modText = getModuleLabels(boss.modules).join(' · ');
-        scene.showCenterToast?.(`★ BOSS: ${boss.bossName} [${modText}] ★`, boss.isRandomCombo ? '#ff66ff' : '#ff5555');
+        scene.cameras.main.shake(200, 0.01);
+        scene.showCenterToast?.(
+            `★ BOSS 출현! 잡몹 정리 완료 — ${boss.bossName} [${modText}] ★`,
+            boss.isRandomCombo ? '#ff66ff' : '#ff5555'
+        );
         scene.uiManager.updateBossHealthBar(boss);
         this.syncUI();
     }
@@ -326,14 +392,18 @@ export default class StageManager {
             this.monsterSpawnTimerEvent.remove(false);
             this.monsterSpawnTimerEvent = null;
         }
+        if (this.relocateTimerEvent) {
+            this.relocateTimerEvent.remove(false);
+            this.relocateTimerEvent = null;
+        }
     }
 
     syncUI() {
         this.scene.uiManager.updateStageUI({
             currentStage: this.currentStage,
-            subStage: this.subStage,
+            waveNumber: this.waveNumber,
             stageKills: this.stageKills,
-            killTarget: this.currentKillTarget || 10,
+            totalKills: this.totalKills,
             stageTimer: this.stageTimer,
             isBossStage: this.isBossStage,
             themeName: this.activeConfig?.themeName || ''

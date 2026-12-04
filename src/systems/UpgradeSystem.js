@@ -323,19 +323,19 @@ export default class UpgradeSystem {
         }, isReroll ? 220 : 450);
 
         const cam = scene.cameras.main;
-        const bg = scene.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.78).setDepth(20);
+        const bg = scene.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.78).setDepth(20).setScrollFactor(0);
         const title = scene.add.text(cam.width / 2, 78, `LEVEL UP! (Lv.${this.level})`, {
             fontSize: '36px',
             fill: '#ffd700',
             fontStyle: 'bold'
-        }).setOrigin(0.5).setDepth(21);
+        }).setOrigin(0.5).setDepth(21).setScrollFactor(0);
         const subLabel = this.wasMaxSlotsOnLevelUp
             ? '강화 카드를 1개 선택하세요 (최대 슬롯 달성: 치명타 +2% 보너스!)'
             : '강화 카드를 1개 선택하세요 (무기 슬롯 +1)';
         const sub = scene.add.text(cam.width / 2, 118, subLabel, {
             fontSize: '16px',
             fill: this.wasMaxSlotsOnLevelUp ? '#fde047' : '#dddddd'
-        }).setOrigin(0.5).setDepth(21);
+        }).setOrigin(0.5).setDepth(21).setScrollFactor(0);
 
         this.overlayObjects.push(bg, title, sub);
 
@@ -352,13 +352,14 @@ export default class UpgradeSystem {
             const card = scene.add.rectangle(x, y, cardWidth, cardHeight, rCfg.bg, 0.96)
                 .setStrokeStyle(choice.rarity === 'LEGENDARY' || choice.rarity === 'GAMBLE' ? 4 : 3, rCfg.border)
                 .setDepth(21)
+                .setScrollFactor(0)
                 .setInteractive({ useHandCursor: true });
 
             const badge = scene.add.text(x, y - 96, `[ ${rCfg.label} ]`, {
                 fontSize: '14px',
                 fill: rCfg.text,
                 fontStyle: 'bold'
-            }).setOrigin(0.5).setDepth(22);
+            }).setOrigin(0.5).setDepth(22).setScrollFactor(0);
 
             const cTitle = scene.add.text(x, y - 54, choice.title, {
                 fontSize: '19px',
@@ -366,7 +367,7 @@ export default class UpgradeSystem {
                 fontStyle: 'bold',
                 align: 'center',
                 wordWrap: { width: cardWidth - 18 }
-            }).setOrigin(0.5).setDepth(22);
+            }).setOrigin(0.5).setDepth(22).setScrollFactor(0);
 
             const cDesc = scene.add.text(x, y + 22, choice.desc, {
                 fontSize: '14px',
@@ -374,7 +375,7 @@ export default class UpgradeSystem {
                 align: 'center',
                 lineSpacing: 6,
                 wordWrap: { width: cardWidth - 22 }
-            }).setOrigin(0.5).setDepth(22);
+            }).setOrigin(0.5).setDepth(22).setScrollFactor(0);
 
             card.on('pointerover', () => card.setScale(1.05));
             card.on('pointerout', () => card.setScale(1));
@@ -397,12 +398,13 @@ export default class UpgradeSystem {
 
         const rerollBtn = scene.add.rectangle(cam.width / 2, cam.height - 85, 310, 42, canReroll ? 0x1e293b : 0x333333, 0.95)
             .setStrokeStyle(2, isFree ? 0x00ff88 : (canPaidReroll ? 0xff6688 : 0x666666))
-            .setDepth(21);
+            .setDepth(21)
+            .setScrollFactor(0);
         const rerollText = scene.add.text(cam.width / 2, cam.height - 85, rerollLabel, {
             fontSize: '15px',
             fill: isFree ? '#00ff88' : (canPaidReroll ? '#ff99aa' : '#888888'),
             fontStyle: 'bold'
-        }).setOrigin(0.5).setDepth(22);
+        }).setOrigin(0.5).setDepth(22).setScrollFactor(0);
 
         const triggerReroll = () => {
             if (!this.isChoosing || !this.canSelect || !canReroll) return;

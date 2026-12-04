@@ -92,15 +92,21 @@ export default class GameScene extends Phaser.Scene {
     }
 
     create(data) {
-        this.bgImage = this.add.image(0, 0, 'bg_grass').setOrigin(0, 0).setDepth(-1);
+        this.worldWidth = 3200;
+        this.worldHeight = 3200;
+        this.physics.world.setBounds(0, 0, this.worldWidth, this.worldHeight);
+        this.cameras.main.setBounds(0, 0, this.worldWidth, this.worldHeight);
+
+        this.bgImage = this.add.tileSprite(0, 0, this.worldWidth, this.worldHeight, 'bg_grass').setOrigin(0, 0).setDepth(-1);
 
         this.gameOver = false;
         this.score = 0;
 
-        // Player Setup
-        this.player = this.physics.add.sprite(this.cameras.main.width / 2, this.cameras.main.height / 2, 'player_image').setOrigin(0.5, 0.5);
+        // Player Setup (월드 중앙 스폰 + 카메라 부드러운 추적)
+        this.player = this.physics.add.sprite(this.worldWidth / 2, this.worldHeight / 2, 'player_image').setOrigin(0.5, 0.5);
         this.player.body.setSize(64, 64).setOffset(32, 32);
         this.player.body.setCollideWorldBounds(true);
+        this.cameras.main.startFollow(this.player, true, 0.12, 0.12);
 
         this.playerSpeed = 200;
         this.player.maxHealth = 100;
@@ -128,12 +134,12 @@ export default class GameScene extends Phaser.Scene {
         this.maxWeaponSlots = 2;
         this.fixedWeapon = null;
 
-        // Groups
-        this.bullets = this.physics.add.group({ defaultKey: 'bullet_effect', maxSize: 100 });
-        this.missiles = this.physics.add.group({ defaultKey: 'missile_effect', maxSize: 10 });
-        this.bossBullets = this.physics.add.group({ defaultKey: 'boss_bullet_effect', maxSize: 80 });
+        // Groups (뱀서형 핵앤슬래시 밀도 대응 확장)
+        this.bullets = this.physics.add.group({ defaultKey: 'bullet_effect', maxSize: 160 });
+        this.missiles = this.physics.add.group({ defaultKey: 'missile_effect', maxSize: 12 });
+        this.bossBullets = this.physics.add.group({ defaultKey: 'boss_bullet_effect', maxSize: 100 });
         this.itemDrops = this.physics.add.group();
-        this.enemies = this.physics.add.group({ maxSize: 180 });
+        this.enemies = this.physics.add.group({ maxSize: 260 });
         this.bossGroup = this.physics.add.group();
 
         // Managers & Systems
@@ -209,7 +215,7 @@ export default class GameScene extends Phaser.Scene {
             padding: { x: 14, y: 6 },
             stroke: '#000000',
             strokeThickness: 3
-        }).setOrigin(0.5).setDepth(30);
+        }).setOrigin(0.5).setDepth(30).setScrollFactor(0);
 
         this.tweens.add({
             targets: toast,
@@ -272,17 +278,20 @@ export default class GameScene extends Phaser.Scene {
         );
         const cam = this.cameras.main;
 
+        const maxW = this.worldWidth || cam.width;
+        const maxH = this.worldHeight || cam.height;
+
         for (let i = 0; i < count; i++) {
             const angle = (Math.PI * 2 / count) * i + Phaser.Math.FloatBetween(-0.25, 0.25);
-            const dx = Phaser.Math.Clamp(x + Math.cos(angle) * 48, 40, cam.width - 40);
-            const dy = Phaser.Math.Clamp(y + Math.sin(angle) * 48, 60, cam.height - 80);
+            const dx = Phaser.Math.Clamp(x + Math.cos(angle) * 48, 40, maxW - 40);
+            const dy = Phaser.Math.Clamp(y + Math.sin(angle) * 48, 60, maxH - 80);
             const rarity = rollDropRarity(currentStage, { minRarity, luckBonus: 0.25 });
             this.dropItem(dx, dy, Phaser.Utils.Array.GetRandom(weaponKeys), rarity);
         }
         if (includePotion) {
             this.dropItem(
-                Phaser.Math.Clamp(x, 40, cam.width - 40),
-                Phaser.Math.Clamp(y, 60, cam.height - 80),
+                Phaser.Math.Clamp(x, 40, maxW - 40),
+                Phaser.Math.Clamp(y, 60, maxH - 80),
                 'potion'
             );
         }
@@ -860,37 +869,39 @@ export default class GameScene extends Phaser.Scene {
         this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
 
         const cam = this.cameras.main;
-        const overlay = this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.78).setDepth(25);
+        const overlay = this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.78).setDepth(25).setScrollFactor(0);
         const box = this.add.rectangle(cam.width / 2, cam.height / 2, 540, 300, 0x1a1a2e, 0.96)
             .setStrokeStyle(4, customWeapon.rarityHex || 0x66ccff)
-            .setDepth(26);
+            .setDepth(26)
+            .setScrollFactor(0);
         const header = this.add.text(cam.width / 2, cam.height / 2 - 108, '무기 조합 가챠 중...', {
             fontSize: '20px',
             fill: '#ffd700',
             fontStyle: 'bold'
-        }).setOrigin(0.5).setDepth(27);
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
         const iconPreview = this.add.sprite(cam.width / 2, cam.height / 2 - 52, 'weapon_sprites', customWeapon.frame ?? 0)
             .setScale(1.8)
             .setVisible(false)
-            .setDepth(27);
+            .setDepth(27)
+            .setScrollFactor(0);
         const slotText = this.add.text(cam.width / 2, cam.height / 2 + 8, '???', {
             fontSize: '22px',
             fill: '#ffffff',
             fontStyle: 'bold',
             align: 'center',
             wordWrap: { width: 470 }
-        }).setOrigin(0.5).setDepth(27);
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
         const statText = this.add.text(cam.width / 2, cam.height / 2 + 54, '', {
             fontSize: '14px',
             fill: '#93c5fd',
             align: 'center'
-        }).setOrigin(0.5).setDepth(27);
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
         const traitText = this.add.text(cam.width / 2, cam.height / 2 + 95, '', {
             fontSize: '14px',
             fill: '#00ff88',
             align: 'center',
             wordWrap: { width: 470 }
-        }).setOrigin(0.5).setDepth(27);
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
 
         const fakeNames = ['폭발하는 권총', '유도 대검', '수상한 마법봉', '거대한 산탄총', '번개 부메랑', '혼돈의 폭탄'];
         let step = 0;
@@ -1021,16 +1032,16 @@ export default class GameScene extends Phaser.Scene {
         const title = result === 'win' ? 'VICTORY!' : 'GAME OVER';
         const color = result === 'win' ? '#00ff88' : '#ff4444';
 
-        this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.6).setDepth(10);
-        this.add.text(cam.width / 2, cam.height / 2 - 60, title, { fontSize: '48px', fill: color, fontStyle: 'bold' }).setOrigin(0.5).setDepth(11);
-        this.add.text(cam.width / 2, cam.height / 2, `Final Score: ${this.score}`, { fontSize: '24px', fill: '#fff' }).setOrigin(0.5).setDepth(11);
+        this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.6).setDepth(10).setScrollFactor(0);
+        this.add.text(cam.width / 2, cam.height / 2 - 60, title, { fontSize: '48px', fill: color, fontStyle: 'bold' }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
+        this.add.text(cam.width / 2, cam.height / 2, `Final Score: ${this.score}`, { fontSize: '24px', fill: '#fff' }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
 
         const restartBtn = this.add.text(cam.width / 2, cam.height / 2 + 60, 'Click to Restart', {
             fontSize: '22px',
             fill: '#ffff00',
             backgroundColor: '#333',
             padding: { x: 16, y: 8 }
-        }).setOrigin(0.5).setDepth(11).setInteractive({ useHandCursor: true });
+        }).setOrigin(0.5).setDepth(11).setScrollFactor(0).setInteractive({ useHandCursor: true });
 
         restartBtn.on('pointerdown', () => this.scene.restart());
     }
@@ -1065,10 +1076,11 @@ export default class GameScene extends Phaser.Scene {
             }
         }
 
-        // 대시 쿨타임 & 실시간 스탯 HUD 갱신
+        // 대시 쿨타임 & 실시간 스탯 & 미니맵 HUD 갱신
         const dashRemain = Math.max(0, this.dashCooldown - (time - this.lastDashTime));
         this.uiManager?.updateActionStatus(dashRemain);
         this.uiManager?.updateStats(this.upgradeSystem?.damageMultiplier ?? 1, this.critChance, this.playerSpeed);
+        this.uiManager?.updateMinimap(this.player, this.enemies, this.bossGroup, this.itemDrops);
 
         // Update Entities & Missiles
         this.weaponSystem.updateMissiles();
