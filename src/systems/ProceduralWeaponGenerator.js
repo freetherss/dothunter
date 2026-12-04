@@ -2,7 +2,6 @@ import { weaponStats, weaponCombinations } from '../config/gameConfig.js';
 import { WEAPON_FRAMES, ALL_WEAPON_FRAMES } from '../config/weaponFrames.js';
 import {
     RARITY_ORDER,
-    WEAPON_RARITIES,
     WEAPON_TRAITS,
     TRAIT_MAP,
     getRarityInfo,

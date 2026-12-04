@@ -5,6 +5,7 @@ import WeaponSystem from '../systems/WeaponSystem.js';
 import StageManager from '../systems/StageManager.js';
 import UpgradeSystem from '../systems/UpgradeSystem.js';
 import ProceduralWeaponGenerator from '../systems/ProceduralWeaponGenerator.js';
+import FieldObjectManager from '../systems/FieldObjectManager.js';
 import SoundManager from '../utils/SoundManager.js';
 import { itemMap, weaponStats, monsterStats } from '../config/gameConfig.js';
 import { rollDropRarity, getRarityInfo } from '../config/weaponTraits.js';
@@ -122,6 +123,11 @@ export default class GameScene extends Phaser.Scene {
         this.isDashing = false;
         this.dashCooldown = 1800;
         this.lastDashTime = -9999;
+        this.gold = 0;
+        this.goldMult = 1.0;
+        this.relics = [];
+        this.isEndlessMode = false;
+        this.isModalOpen = false;
         this.activeAcidZones = 0;
         this.activeBlackholes = 0;
         this.activeOrbitBlades = 0;
@@ -148,12 +154,15 @@ export default class GameScene extends Phaser.Scene {
         this.weaponSystem = new WeaponSystem(this);
         this.stageManager = new StageManager(this);
         this.upgradeSystem = new UpgradeSystem(this);
+        this.fieldObjectManager = new FieldObjectManager(this);
 
         this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+        this.uiManager.updateGold(this.gold, this.relics.length);
 
-        // Input (상시 자동공격 + 이동/대시/무기합체)
+        // Input (상시 자동공격 + 이동/대시/무기합체/오브젝트 상호작용)
         this.keys = this.input.keyboard.addKeys('W,A,S,D');
         this.input.keyboard.on('keydown-F', () => this.fuseWeapons());
+        this.input.keyboard.on('keydown-E', () => this.fieldObjectManager.tryInteract());
         this.input.keyboard.on('keydown-SPACE', () => this.performDash());
 
         // Collisions
@@ -485,6 +494,10 @@ export default class GameScene extends Phaser.Scene {
                 entity.die();
                 this.stageManager.onBossKilled(bx, by);
             } else {
+                const baseGold = entity.isGoldenMimic ? 60 : 3;
+                const goldGain = Math.max(1, Math.round(baseGold * (this.goldMult || 1) * (1 + wealthStack * 0.35)));
+                this.addGold(goldGain);
+
                 if (entity.isGoldenMimic) {
                     this.soundManager.playJackpot();
                     this.cameras.main.shake(180, 0.01);
@@ -1022,6 +1035,299 @@ export default class GameScene extends Phaser.Scene {
         }
     }
 
+    addGold(amount) {
+        this.gold = Math.max(0, (this.gold || 0) + amount);
+        this.uiManager?.updateGold(this.gold, this.relics?.length || 0);
+    }
+
+    grantBossRelic(relic) {
+        if (!relic) return;
+        this.relics.push(relic);
+        this.uiManager?.updateGold(this.gold, this.relics.length);
+
+        if (relic.id === 'golden_heart') {
+            this.player.maxHealth += 30;
+            this.player.health = Math.min(this.player.maxHealth, this.player.health + 40);
+            this.goldMult = Number(((this.goldMult || 1) + 0.4).toFixed(2));
+            this.uiManager?.updateHealthBar(this.player.health, this.player.maxHealth);
+        } else if (relic.id === 'fury_sigil') {
+            if (this.upgradeSystem) {
+                this.upgradeSystem.damageMultiplier = Number((this.upgradeSystem.damageMultiplier + 0.25).toFixed(2));
+            }
+            this.critChance = Math.min(0.88, (this.critChance || 0.12) + 0.08);
+            this.dashCooldown = Math.max(650, Math.round(this.dashCooldown * 0.75));
+        } else if (relic.id === 'laser_core') {
+            this.time.addEvent({
+                delay: 5500,
+                loop: true,
+                callback: () => {
+                    if (this.gameOver || this.isModalOpen || this.isFusing || this.upgradeSystem?.isChoosing || !this.player?.active) return;
+                    const target = this.getAimTarget();
+                    if (!target) return;
+                    const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, target.worldX, target.worldY);
+                    const ex = this.player.x + Math.cos(angle) * 650;
+                    const ey = this.player.y + Math.sin(angle) * 650;
+                    const g = this.add.graphics().setDepth(13);
+                    g.lineStyle(18, 0xff2266, 0.4).lineBetween(this.player.x, this.player.y, ex, ey);
+                    g.lineStyle(6, 0xffffff, 1).lineBetween(this.player.x, this.player.y, ex, ey);
+                    this.tweens.add({ targets: g, alpha: 0, duration: 220, onComplete: () => g.destroy() });
+                    const line = new Phaser.Geom.Line(this.player.x, this.player.y, ex, ey);
+                    const dmg = Math.max(45, Math.round((this.fixedWeapon?.damage || 28) * 2.2));
+                    [...this.enemies.getChildren(), ...this.bossGroup.getChildren()].forEach(t => {
+                        if (t.active && Phaser.Geom.Intersects.LineToCircle(line, new Phaser.Geom.Circle(t.x, t.y, 28))) {
+                            this.handleDamage(t, dmg, '#ff4488');
+                        }
+                    });
+                    this.soundManager?.playShoot();
+                }
+            });
+        } else if (relic.id === 'gravity_core') {
+            this.time.addEvent({
+                delay: 6500,
+                loop: true,
+                callback: () => {
+                    if (this.gameOver || this.isModalOpen || this.isFusing || this.upgradeSystem?.isChoosing || !this.player?.active) return;
+                    const dmg = Math.max(40, Math.round((this.fixedWeapon?.damage || 25) * 1.9));
+                    this._spawnBlackhole(this.player.x, this.player.y, dmg, 2);
+                }
+            });
+        } else if (relic.id === 'orbital_meteor') {
+            this.time.addEvent({
+                delay: 5000,
+                loop: true,
+                callback: () => {
+                    if (this.gameOver || this.isModalOpen || this.isFusing || this.upgradeSystem?.isChoosing || !this.player?.active) return;
+                    const targets = [...this.enemies.getChildren(), ...this.bossGroup.getChildren()].filter(t => t.active);
+                    if (targets.length === 0) return;
+                    const dmg = Math.max(38, Math.round((this.fixedWeapon?.damage || 24) * 1.8));
+                    for (let i = 0; i < 3; i++) {
+                        this.time.delayedCall(i * 180, () => {
+                            if (this.gameOver || !this.player?.active) return;
+                            const pick = Phaser.Utils.Array.GetRandom(targets);
+                            if (!pick?.active) return;
+                            this.weaponSystem?.spawnExplosionFx(pick.x, pick.y, 85, 0xff5500);
+                            [...this.enemies.getChildren(), ...this.bossGroup.getChildren()].forEach(t => {
+                                if (t.active && Phaser.Math.Distance.Between(pick.x, pick.y, t.x, t.y) <= 85) {
+                                    this.handleDamage(t, dmg, '#ff8833');
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    showBossRewardModal(stageNumber, onComplete) {
+        this.isModalOpen = true;
+        this.physics.pause();
+
+        const cam = this.cameras.main;
+        const cx = cam.width / 2;
+        const cy = cam.height / 2;
+        const ui = [];
+
+        // 보물~전설 확정 무기 1정 생성 (후반 챕터일수록 전설 확률 상승)
+        const weaponKeys = Object.keys(itemMap).filter(k => itemMap[k].type === 'weapon');
+        const isLeg = Math.random() < Math.min(0.75, 0.3 + (typeof stageNumber === 'number' ? stageNumber * 0.1 : 0.2));
+        const forcedRarity = isLeg ? 'legendary' : 'treasure';
+        const rewardWeapon = ProceduralWeaponGenerator.generate(
+            [
+                { key: Phaser.Utils.Array.GetRandom(weaponKeys), rarity: forcedRarity },
+                { key: Phaser.Utils.Array.GetRandom(weaponKeys), rarity: forcedRarity }
+            ],
+            { forcedRarity }
+        );
+
+        const overlay = this.add.rectangle(cx, cy, cam.width, cam.height, 0x000000, 0.82).setDepth(26).setScrollFactor(0);
+        const title = this.add.text(cx, 44, `👑 CHAPTER ${stageNumber} BOSS CLEAR — 전리품 상자 👑`, {
+            fontSize: '23px',
+            fill: '#fbbf24',
+            fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
+
+        // 상단: 확정 보물/전설 무기 패널
+        const wPanel = this.add.rectangle(cx, 148, 660, 124, 0x1e1b4b, 0.96)
+            .setStrokeStyle(3, rewardWeapon.rarityHex, 1)
+            .setDepth(27).setScrollFactor(0);
+        const wIcon = this.add.sprite(cx - 275, 148, 'weapon_sprites', rewardWeapon.frame ?? 0)
+            .setScale(1.8).setTint(rewardWeapon.tint ?? 0xffffff).setDepth(28).setScrollFactor(0);
+        const wName = this.add.text(cx - 215, 110, `[${rewardWeapon.rarityLabel}] ${rewardWeapon.label}`, {
+            fontSize: '16px',
+            fill: rewardWeapon.rarityColor,
+            fontStyle: 'bold',
+            wordWrap: { width: 390 }
+        }).setDepth(28).setScrollFactor(0);
+        const wStats = this.add.text(cx - 215, 138, `DMG ${rewardWeapon.damage} | ${rewardWeapon.cooldown}ms | 슬롯 ${rewardWeapon.traits.length}/${rewardWeapon.maxTraitSlots}\n특성: ${rewardWeapon.traitLabels.join(' · ')}`, {
+            fontSize: '13px',
+            fill: '#e2e8f0',
+            lineSpacing: 4
+        }).setDepth(28).setScrollFactor(0);
+
+        let weaponHandled = false;
+        const equipBtn = this.add.rectangle(cx + 220, 124, 165, 34, 0x047857, 0.95)
+            .setStrokeStyle(2, 0x34d399, 1).setDepth(28).setScrollFactor(0).setInteractive({ useHandCursor: true });
+        const equipTxt = this.add.text(cx + 220, 124, '교체 장착', { fontSize: '14px', fill: '#fff', fontStyle: 'bold' })
+            .setOrigin(0.5).setDepth(29).setScrollFactor(0);
+
+        const absorbBtn = this.add.rectangle(cx + 220, 170, 165, 34, 0x6d28d9, 0.95)
+            .setStrokeStyle(2, 0xc084fc, 1).setDepth(28).setScrollFactor(0).setInteractive({ useHandCursor: true });
+        const absorbTxt = this.add.text(cx + 220, 170, this.fixedWeapon ? '현재 무기에 흡수' : '인벤토리 보관', { fontSize: '13px', fill: '#fff', fontStyle: 'bold' })
+            .setOrigin(0.5).setDepth(29).setScrollFactor(0);
+
+        const markWeaponDone = (msg) => {
+            weaponHandled = true;
+            equipBtn.disableInteractive().setFillStyle(0x334155, 0.7);
+            absorbBtn.disableInteractive().setFillStyle(0x334155, 0.7);
+            equipTxt.setText(msg).setColor('#fde047');
+            absorbTxt.setText('아래 유물 1개 선택').setColor('#94a3b8');
+        };
+
+        equipBtn.on('pointerdown', () => {
+            if (weaponHandled) return;
+            this.fixedWeapon = rewardWeapon;
+            this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+            this.soundManager?.playFanfare();
+            markWeaponDone('✓ 교체 장착 완료!');
+        });
+
+        absorbBtn.on('pointerdown', () => {
+            if (weaponHandled) return;
+            if (this.fixedWeapon) {
+                this.fixedWeapon = ProceduralWeaponGenerator.attach(this.fixedWeapon, [{ key: rewardWeapon.baseId, rarity: rewardWeapon.rarity }]);
+                this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+                this.soundManager?.playJackpot();
+                markWeaponDone('✓ 흡수 강화 완료!');
+            } else {
+                this.fixedWeapon = rewardWeapon;
+                this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+                this.soundManager?.playFanfare();
+                markWeaponDone('✓ 무기 장착 완료!');
+            }
+        });
+
+        ui.push(overlay, title, wPanel, wIcon, wName, wStats, equipBtn, equipTxt, absorbBtn, absorbTxt);
+
+        // 하단: 보스 유물(Relic) 3택 1
+        const relicHeader = this.add.text(cx, 240, '보스 고유 유물 1개를 선택하여 다음 챕터로 진행하세요', {
+            fontSize: '16px',
+            fill: '#38bdf8',
+            fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(27).setScrollFactor(0);
+        ui.push(relicHeader);
+
+        const relicPool = [
+            { id: 'laser_core', title: '⚡ 레이저 코어', desc: '5.5초마다 가장 가까운 적에게\n관통 미니 가스터 레이저 발사' },
+            { id: 'gravity_core', title: '🌀 중력장 생성기', desc: '6.5초마다 주변 적을 끌어당겨\n보라색 충격파 대폭발' },
+            { id: 'orbital_meteor', title: '☄ 궤도 폭격기', desc: '5초마다 적 머리 위로\n3연속 화염 메테오 투하' },
+            { id: 'golden_heart', title: '💛 황금 심장', desc: '최대 HP +30 · 즉시 HP +40\n골드 획득량 +40% 영구 증가' },
+            { id: 'fury_sigil', title: '🔥 폭주의 인장', desc: '공격력 +25% · 치명타 +8%\n대시 쿨타임 -25% 단축' }
+        ];
+        const choices = Phaser.Utils.Array.Shuffle([...relicPool]).slice(0, 3);
+        const cardW = 205;
+        const cardH = 195;
+        const gap = 22;
+        const startX = cx - (cardW + gap);
+
+        choices.forEach((relic, idx) => {
+            const x = startX + idx * (cardW + gap);
+            const y = 378;
+            const card = this.add.rectangle(x, y, cardW, cardH, 0x0f172a, 0.96)
+                .setStrokeStyle(3, 0xfbbf24, 1)
+                .setDepth(27).setScrollFactor(0)
+                .setInteractive({ useHandCursor: true });
+            const rTitle = this.add.text(x, y - 55, relic.title, {
+                fontSize: '17px',
+                fill: '#fde047',
+                fontStyle: 'bold',
+                align: 'center'
+            }).setOrigin(0.5).setDepth(28).setScrollFactor(0);
+            const rDesc = this.add.text(x, y + 14, relic.desc, {
+                fontSize: '13px',
+                fill: '#f1f5f9',
+                align: 'center',
+                lineSpacing: 6,
+                wordWrap: { width: cardW - 20 }
+            }).setOrigin(0.5).setDepth(28).setScrollFactor(0);
+
+            card.on('pointerover', () => card.setScale(1.04));
+            card.on('pointerout', () => card.setScale(1));
+            card.on('pointerdown', () => {
+                if (!weaponHandled && !this.fixedWeapon) {
+                    this.fixedWeapon = rewardWeapon;
+                    this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
+                }
+                this.grantBossRelic(relic);
+                this.soundManager?.playJackpot();
+                ui.forEach(o => { if (o && o.active !== false) o.destroy(); });
+                this.isModalOpen = false;
+                this.physics.resume();
+                onComplete?.();
+            });
+            ui.push(card, rTitle, rDesc);
+        });
+    }
+
+    showVictoryChoiceModal() {
+        this.isModalOpen = true;
+        this.physics.pause();
+
+        const cam = this.cameras.main;
+        const cx = cam.width / 2;
+        const cy = cam.height / 2;
+        const ui = [];
+
+        const overlay = this.add.rectangle(cx, cy, cam.width, cam.height, 0x000000, 0.85).setDepth(28).setScrollFactor(0);
+        const box = this.add.rectangle(cx, cy, 560, 360, 0x0f172a, 0.98)
+            .setStrokeStyle(4, 0xfbbf24, 1).setDepth(29).setScrollFactor(0);
+        const header = this.add.text(cx, cy - 132, '🏆 VICTORY! 정규 런 클리어! 🏆', {
+            fontSize: '28px',
+            fill: '#fbbf24',
+            fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(30).setScrollFactor(0);
+
+        const wLabel = this.fixedWeapon ? `[${this.fixedWeapon.rarityLabel}] ${this.fixedWeapon.label}` : '기본 무기';
+        const relicNames = this.relics.length > 0 ? this.relics.map(r => r.title).join(', ') : '없음';
+        const summary = this.add.text(cx, cy - 30,
+            `최종 점수: ${this.score}  |  총 처치: ${this.stageManager?.totalKills || 0}  |  골드: ${this.gold}G\n\n최종 무기: ${wLabel}\n보유 유물: ${relicNames}`,
+            {
+                fontSize: '15px',
+                fill: '#e2e8f0',
+                align: 'center',
+                lineSpacing: 6,
+                wordWrap: { width: 510 }
+            }
+        ).setOrigin(0.5).setDepth(30).setScrollFactor(0);
+
+        const endlessBtn = this.add.rectangle(cx - 125, cy + 110, 220, 48, 0x7c2d12, 0.96)
+            .setStrokeStyle(3, 0xf97316, 1).setDepth(30).setScrollFactor(0).setInteractive({ useHandCursor: true });
+        const endlessTxt = this.add.text(cx - 125, cy + 110, '🔥 무한 심연(6+) 도전', {
+            fontSize: '16px', fill: '#ffedd5', fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(31).setScrollFactor(0);
+
+        const restartBtn = this.add.rectangle(cx + 125, cy + 110, 220, 48, 0x1e3a8a, 0.96)
+            .setStrokeStyle(3, 0x38bdf8, 1).setDepth(30).setScrollFactor(0).setInteractive({ useHandCursor: true });
+        const restartTxt = this.add.text(cx + 125, cy + 110, '🔄 새 런 시작', {
+            fontSize: '16px', fill: '#e0f2fe', fontStyle: 'bold'
+        }).setOrigin(0.5).setDepth(31).setScrollFactor(0);
+
+        endlessBtn.on('pointerdown', () => {
+            this.isEndlessMode = true;
+            ui.forEach(o => { if (o && o.active !== false) o.destroy(); });
+            this.isModalOpen = false;
+            this.physics.resume();
+            this.stageManager.startStage(6);
+        });
+
+        restartBtn.on('pointerdown', () => {
+            ui.forEach(o => { if (o && o.active !== false) o.destroy(); });
+            this.isModalOpen = false;
+            this.scene.restart();
+        });
+
+        ui.push(overlay, box, header, summary, endlessBtn, endlessTxt, restartBtn, restartTxt);
+    }
+
     endGame(result = 'lose') {
         if (this.gameOver) return;
         this.gameOver = true;
@@ -1069,18 +1375,19 @@ export default class GameScene extends Phaser.Scene {
         }
 
         // 상시 자동 사격 & 가장 가까운 적 오토에임 (적이 존재할 때만 발사)
-        if (!this.upgradeSystem?.isChoosing && !this.isFusing) {
+        if (!this.upgradeSystem?.isChoosing && !this.isFusing && !this.isModalOpen) {
             const aimTarget = this.getAimTarget();
             if (aimTarget) {
                 this.weaponSystem.performAttack(aimTarget);
             }
         }
 
-        // 대시 쿨타임 & 실시간 스탯 & 미니맵 HUD 갱신
+        // 대시 쿨타임 & 실시간 스탯 & 필드 오브젝트 & 미니맵 HUD 갱신
         const dashRemain = Math.max(0, this.dashCooldown - (time - this.lastDashTime));
         this.uiManager?.updateActionStatus(dashRemain);
         this.uiManager?.updateStats(this.upgradeSystem?.damageMultiplier ?? 1, this.critChance, this.playerSpeed);
-        this.uiManager?.updateMinimap(this.player, this.enemies, this.bossGroup, this.itemDrops);
+        this.fieldObjectManager?.update();
+        this.uiManager?.updateMinimap(this.player, this.enemies, this.bossGroup, this.itemDrops, this.fieldObjectManager?.objects);
 
         // Update Entities & Missiles
         this.weaponSystem.updateMissiles();

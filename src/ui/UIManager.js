@@ -46,6 +46,17 @@ export default class UIManager {
             .setOrigin(1, 0)
             .setDepth(6)
             .setScrollFactor(0);
+        this.goldText = scene.add
+            .text(width - 10, 102, 'GOLD: 0G | RELICS: 0', {
+                fontSize: '12px',
+                fill: '#fbbf24',
+                fontStyle: 'bold',
+                backgroundColor: '#00000088',
+                padding: { x: 6, y: 2 }
+            })
+            .setOrigin(1, 0)
+            .setDepth(6)
+            .setScrollFactor(0);
 
         // Stage UI (Top Left)
         this.stageText = scene.add.text(10, 40, 'Chapter 1', { fontSize: '18px', fill: '#fff', fontStyle: 'bold' }).setDepth(6).setScrollFactor(0);
@@ -81,7 +92,7 @@ export default class UIManager {
         this.fusionHintText = scene.add.text(
             10,
             height - 84,
-            '[WASD] 이동 | [Space] 대시 | [F] 무기 합체 가챠 | 아이콘 클릭: 버리기',
+            '[WASD] 이동 | [Space] 대시 | [F] 무기 합체 | [E] 슬롯/제단 상호작용',
             {
                 fontSize: '12px',
                 fill: '#dddddd',
@@ -100,10 +111,10 @@ export default class UIManager {
             lineSpacing: 3
         }).setOrigin(1, 1).setDepth(6).setScrollFactor(0).setVisible(false);
 
-        // Minimap (Top Right below Stats)
+        // Minimap (Top Right below Gold/Relics)
         this.minimapSize = 86;
         this.minimapX = width - this.minimapSize - 10;
-        this.minimapY = 108;
+        this.minimapY = 126;
         this.minimapBg = scene.add.rectangle(
             this.minimapX + this.minimapSize / 2,
             this.minimapY + this.minimapSize / 2,
@@ -117,7 +128,11 @@ export default class UIManager {
         this.updateHealthBar(scene.player.health, scene.player.maxHealth);
     }
 
-    updateMinimap(player, enemies, bossGroup, itemDrops) {
+    updateGold(gold = 0, relicCount = 0) {
+        this.goldText?.setText(`GOLD: ${gold}G | RELICS: ${relicCount}`);
+    }
+
+    updateMinimap(player, enemies, bossGroup, itemDrops, fieldObjects = []) {
         if (!this.minimapGfx || !player?.active) return;
         const worldW = this.scene.worldWidth || 3200;
         const worldH = this.scene.worldHeight || 3200;
@@ -127,6 +142,15 @@ export default class UIManager {
         const oy = this.minimapY;
 
         this.minimapGfx.clear();
+
+        // 필드 도파민 오브젝트 (슬롯머신=금색, 피의제단=자주, 자석=시안)
+        if (Array.isArray(fieldObjects)) {
+            for (const obj of fieldObjects) {
+                if (obj.used) continue;
+                const col = obj.type === 'slot_machine' ? 0xfbbf24 : (obj.type === 'blood_altar' ? 0xe879f9 : 0x22d3ee);
+                this.minimapGfx.fillStyle(col, 1).fillRect(ox + obj.x * sx - 2, oy + obj.y * sy - 2, 4, 4);
+            }
+        }
 
         // 바닥 드랍 무기 (희귀/보물/전설 표시)
         itemDrops?.children?.each(d => {

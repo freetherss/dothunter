@@ -59,6 +59,9 @@ export default class StageManager {
         this.stageTimer = this.survivalDuration;
         this.clearTimers();
 
+        // 챕터별 필드 도파민 오브젝트(슬롯머신/피의 제단/자석 오브) 배치
+        scene.fieldObjectManager?.spawnChapterObjects();
+
         scene.showCenterToast?.(
             `CHAPTER ${stageNumber}: ${this.activeConfig.themeName} — 90초 생존 시작!`,
             '#38bdf8'
@@ -285,24 +288,27 @@ export default class StageManager {
         scene.enemies.clear(true, true);
         scene.uiManager.showBossHealthBar(false);
 
-        const dropX = bossX ?? scene.player?.x ?? (scene.worldWidth || 800) / 2;
-        const dropY = bossY ?? scene.player?.y ?? (scene.worldHeight || 600) / 2;
-        scene.spawnJackpotWeaponBurst?.(dropX, dropY, 3, true, 'rare');
+        const stageNum = typeof this.currentStage === 'number' ? this.currentStage : 1;
+        const bossGold = Math.round((150 + stageNum * 35) * (scene.goldMult || 1));
+        scene.addGold?.(bossGold);
         scene.soundManager?.playJackpot();
         scene.cameras.main.shake(220, 0.012);
 
-        const cam = scene.cameras.main;
-        const toast = scene.add.text(cam.width / 2, cam.height / 2 - 60,
-            `CHAPTER ${this.currentStage} CLEAR! (보스 잭팟 드랍!)`,
-            { fontSize: '28px', fill: '#00ff88', fontStyle: 'bold', backgroundColor: '#111111', padding: { x: 16, y: 8 } }
-        ).setOrigin(0.5).setDepth(20).setScrollFactor(0);
+        const dropX = bossX ?? scene.player?.x ?? (scene.worldWidth || 800) / 2;
+        const dropY = bossY ?? scene.player?.y ?? (scene.worldHeight || 600) / 2;
+        scene.weaponSystem?.spawnExplosionFx(dropX, dropY, 140, 0xfbbf24);
+        scene.showCenterToast?.(`👑 보스 격파! (+${bossGold}G) 보스 전리품 상자 개봉!`, '#fbbf24');
 
-        scene.time.delayedCall(3200, () => {
-            toast.destroy();
-            if (!scene.gameOver) {
-                const nextStage = typeof this.currentStage === 'number' ? this.currentStage + 1 : 2;
-                this.startStage(nextStage);
-            }
+        scene.time.delayedCall(1000, () => {
+            if (scene.gameOver) return;
+            scene.showBossRewardModal?.(stageNum, () => {
+                if (scene.gameOver) return;
+                if (stageNum === 5 && !scene.isEndlessMode) {
+                    scene.showVictoryChoiceModal?.();
+                } else {
+                    this.startStage(stageNum + 1);
+                }
+            });
         });
     }
 
