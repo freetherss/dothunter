@@ -1,4 +1,5 @@
 import { itemMap, weaponStats } from '../config/gameConfig.js';
+import { getRarityInfo } from '../config/weaponTraits.js';
 import { getModuleLabels } from '../systems/BossModules.js';
 
 /**
@@ -134,15 +135,22 @@ export default class UIManager {
         const gap = 7;
         const startX = 30;
 
-        // 일반 무기 슬롯 (2~6칸)
+        // 일반 무기 슬롯 (2~6칸) - 드랍 등급별 테두리 색상 표시
         for (let i = 0; i < maxSlots; i++) {
             const x = startX + i * (slotSize + gap);
+            const rawItem = inventory[i];
+            const weaponKey = typeof rawItem === 'object' && rawItem ? rawItem.key : rawItem;
+            const itemRarity = typeof rawItem === 'object' && rawItem?.rarity ? rawItem.rarity : 'common';
+            const rarityInfo = getRarityInfo(itemRarity);
+            const borderHex = weaponKey
+                ? (itemRarity !== 'common' ? rarityInfo.hex : (i === 0 && !fixedWeapon ? 0x00ff88 : 0x888888))
+                : 0x555555;
+
             const box = this.scene.add.rectangle(x, this.slotY, slotSize, slotSize, 0x222222, 0.85)
-                .setStrokeStyle(2, i === 0 && !fixedWeapon ? 0x00ff88 : 0x888888)
+                .setStrokeStyle(itemRarity === 'legendary' ? 3 : 2, borderHex)
                 .setDepth(5);
             this.slotObjects.push(box);
 
-            const weaponKey = inventory[i];
             if (weaponKey && itemMap[weaponKey]) {
                 const itemData = itemMap[weaponKey];
                 const iconScale = itemData.sheet === 'weapon_sprites' ? 1.0 : 0.062;
@@ -159,16 +167,17 @@ export default class UIManager {
             }
         }
 
-        // 고정 무기 칸 (조합 무기 전용 - 중복 push 제거 & 아이콘/배지 분리)
+        // 고정 무기 칸 (조합 무기 전용 - 4등급 색상 & 슬롯 현황 표시)
         const fixedX = startX + maxSlots * (slotSize + gap) + 18;
-        const tierHex = fixedWeapon?.isOverclock ? 0xffd700 : (fixedWeapon ? 0x66ccff : 0x665500);
+        const fixedRarityInfo = fixedWeapon ? getRarityInfo(fixedWeapon.rarity || 'common') : null;
+        const tierHex = fixedRarityInfo ? fixedRarityInfo.hex : 0x665500;
         const fixedBox = this.scene.add.rectangle(fixedX, this.slotY, slotSize + 6, slotSize + 6, 0x221a33, 0.92)
-            .setStrokeStyle(2, tierHex)
+            .setStrokeStyle(fixedWeapon?.rarity === 'legendary' ? 3 : 2, tierHex)
             .setDepth(5);
-        const fixedLabelText = fixedWeapon?.tier ? `FIXED [${fixedWeapon.tier}]` : 'FIXED';
+        const fixedLabelText = fixedWeapon ? `[${fixedWeapon.rarityLabel || fixedWeapon.tier || '보통'}]` : 'FIXED';
         const fixedLabel = this.scene.add.text(fixedX, this.slotY - 30, fixedLabelText, {
             fontSize: '11px',
-            fill: fixedWeapon?.tierColor || '#ffd700',
+            fill: fixedWeapon?.rarityColor || fixedWeapon?.tierColor || '#ffd700',
             fontStyle: 'bold'
         }).setOrigin(0.5).setDepth(6);
         this.slotObjects.push(fixedBox, fixedLabel);
@@ -183,13 +192,14 @@ export default class UIManager {
 
             // 우하단 고정 무기 상세 정보 패널 갱신
             const labelText = isProc ? fixedWeapon.label : (weaponStats[fixedWeapon]?.label || fixedWeapon);
-            const tierBadge = fixedWeapon.tier ? `[${fixedWeapon.tier}] ` : '';
+            const rBadge = `[${fixedWeapon.rarityLabel || fixedWeapon.tier || '보통'}] `;
+            const slotStr = isProc ? `슬롯 ${(fixedWeapon.traits || []).length}/${fixedWeapon.maxTraitSlots || 4}` : '';
             const statsLine = isProc
-                ? `DMG ${fixedWeapon.damage} | ${fixedWeapon.cooldown}ms | ${(fixedWeapon.traitLabels || []).slice(0, 4).join('·')}`
+                ? `DMG ${fixedWeapon.damage} | ${fixedWeapon.cooldown}ms | ${slotStr} | ${(fixedWeapon.traitLabels || []).join('·')}`
                 : '';
             this.fixedInfoText
-                .setText(`${tierBadge}${labelText}\n${statsLine}`)
-                .setColor(fixedWeapon.tierColor || '#ffd700')
+                .setText(`${rBadge}${labelText}\n${statsLine}`)
+                .setColor(fixedWeapon.rarityColor || fixedWeapon.tierColor || '#ffd700')
                 .setVisible(true);
         } else {
             this.fixedInfoText.setVisible(false);

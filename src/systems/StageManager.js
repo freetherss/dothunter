@@ -130,11 +130,12 @@ export default class StageManager {
      */
     estimatePlayerDps() {
         const scene = this.scene;
-        const weapon = scene.fixedWeapon || scene.weaponInventory?.[0] || 'gun';
-        const isProc = typeof weapon === 'object' && weapon.isProcedural;
+        const rawWeapon = scene.fixedWeapon || scene.weaponInventory?.[0] || 'gun';
+        const isProc = typeof rawWeapon === 'object' && rawWeapon.isProcedural;
+        const weapon = (!isProc && typeof rawWeapon === 'object' && rawWeapon.key) ? rawWeapon.key : rawWeapon;
 
-        const baseDmg = isProc ? (weapon.damage || 24) : (weaponStats[weapon]?.damage || 24);
-        const baseCd = isProc ? (weapon.cooldown || 260) : (weaponStats[weapon]?.cooldown || 300);
+        const baseDmg = isProc ? (rawWeapon.damage || 24) : (weaponStats[weapon]?.damage || 24);
+        const baseCd = isProc ? (rawWeapon.cooldown || 260) : (weaponStats[weapon]?.cooldown || 300);
         const effCdMs = Math.max(60, baseCd * (scene.upgradeSystem?.cooldownMultiplier ?? 1));
 
         const dmgMult = scene.upgradeSystem?.damageMultiplier ?? 1;

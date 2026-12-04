@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import { weaponStats, itemMap } from '../config/gameConfig.js';
+import { getRarityInfo } from '../config/weaponTraits.js';
 
 /**
  * 플레이어의 무기 공격(기본 무기 18종 + 절차적 조합 무기) 및 도트 이펙트를 처리하는 시스템
@@ -8,6 +9,8 @@ export default class WeaponSystem {
     constructor(scene) {
         this.scene = scene;
         this.lastAttackTime = 0;
+        this.attackCounter = 0;
+        this.activeTurrets = 0;
     }
 
     /**
@@ -25,7 +28,10 @@ export default class WeaponSystem {
         onHitTraits = null,
         traitStacks = null,
         bounce = false,
-        angularVelocity = 0
+        angularVelocity = 0,
+        spiral = false,
+        bonusCritChance = 0,
+        bonusCritMult = 0
     } = {}) {
         bullet.setActive(true).setVisible(true).setAlpha(1).setRotation(0);
         if (frame !== undefined) {
@@ -52,6 +58,12 @@ export default class WeaponSystem {
         bullet.isHoming = Boolean(isHoming);
         bullet.onHitTraits = onHitTraits;
         bullet.traitStacks = traitStacks;
+        bullet.isSpiral = Boolean(spiral);
+        bullet.spiralBirth = this.scene.time.now;
+        bullet.spiralBaseAngle = 0;
+        bullet.spiralSpeed = 480;
+        bullet.bonusCritChance = bonusCritChance;
+        bullet.bonusCritMult = bonusCritMult;
         bullet.hitCooldowns = new Map();
         return bullet;
     }
@@ -138,22 +150,27 @@ export default class WeaponSystem {
         if (scene.gameOver || scene.upgradeSystem?.isChoosing || !scene.player) return;
 
         const now = scene.time.now;
-        const weapon = scene.fixedWeapon || scene.weaponInventory[0] || 'gun';
-        const isProc = typeof weapon === 'object' && weapon.isProcedural;
-        const baseCooldown = isProc ? weapon.cooldown : (weaponStats[weapon]?.cooldown ?? 300);
+        const rawWeapon = scene.fixedWeapon || scene.weaponInventory[0] || 'gun';
+        const isProc = typeof rawWeapon === 'object' && rawWeapon.isProcedural;
+        const weapon = (!isProc && typeof rawWeapon === 'object' && rawWeapon.key) ? rawWeapon.key : rawWeapon;
+        const baseCooldown = isProc ? rawWeapon.cooldown : (weaponStats[weapon]?.cooldown ?? 300);
         const cooldown = baseCooldown * (scene.upgradeSystem?.cooldownMultiplier ?? 1);
         if (now - this.lastAttackTime < cooldown) return;
         this.lastAttackTime = now;
 
+        const invRarityMult = (!isProc && typeof rawWeapon === 'object' && rawWeapon.rarity)
+            ? getRarityInfo(rawWeapon.rarity).damageMult
+            : 1.0;
+
         // 초근접(42px 이내) 밀착 몬스터 타격 보정
         this.hitPointBlankEnemies(
-            isProc ? weapon.damage : (weaponStats[weapon]?.damage ?? 1),
-            isProc ? weapon.traits : null,
-            isProc ? weapon.traitStacks : null
+            isProc ? rawWeapon.damage : Math.round((weaponStats[weapon]?.damage ?? 1) * invRarityMult),
+            isProc ? rawWeapon.traits : null,
+            isProc ? rawWeapon.traitStacks : null
         );
 
         if (isProc) {
-            this.performProceduralAttack(pointer, weapon);
+            this.performProceduralAttack(pointer, rawWeapon);
             return;
         }
 
@@ -496,8 +513,61 @@ export default class WeaponSystem {
         }
     }
 
-    performProceduralAttack(pointer, weapon) {
+    spawnMiniTurret(x, y, damage, tint = 0x38bdf8, stack = 1) {
         const scene = this.scene;
+        if (this.activeTurrets >= 3 || scene.gameOver) return;
+        this.activeTurrets++;
+
+        const base = scene.add.circle(x, y, 13, 0x1e293b, 0.92)
+            .setStrokeStyle(2, tint || 0x38bdf8, 1)
+            .setDepth(5);
+        const core = scene.add.circle(x, y, 5, tint || 0x38bdf8, 1).setDepth(6);
+
+        const fireEvt = scene.time.addEvent({
+            delay: stack >= 2 ? 320 : 450,
+            repeat: stack >= 2 ? 12 : 8,
+            callback: () => {
+                if (!base.active || scene.gameOver) return;
+                const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
+                if (targets.length === 0) return;
+                let nearest = null;
+                let minDist = 360;
+                for (const t of targets) {
+                    const d = Phaser.Math.Distance.Between(x, y, t.x, t.y);
+                    if (d < minDist) {
+                        minDist = d;
+                        nearest = t;
+                    }
+                }
+                if (!nearest) return;
+                const b = scene.bullets.get(x, y);
+                if (!b) return;
+                this.initBullet(b, {
+                    texture: 'fx_bolt',
+                    scale: 0.9,
+                    bodySize: 12,
+                    damage: Math.max(8, Math.round(damage)),
+                    tint: tint || 0x38bdf8
+                });
+                const ang = Phaser.Math.Angle.Between(x, y, nearest.x, nearest.y);
+                b.setRotation(ang);
+                scene.physics.velocityFromRotation(ang, 560, b.body.velocity);
+                scene.time.delayedCall(900, () => { if (b.active) b.destroy(); });
+            }
+        });
+
+        scene.time.delayedCall(stack >= 2 ? 4400 : 3800, () => {
+            fireEvt.remove(false);
+            if (base.active) base.destroy();
+            if (core.active) core.destroy();
+            this.activeTurrets = Math.max(0, this.activeTurrets - 1);
+        });
+    }
+
+    performProceduralAttack(pointer, weapon, isExtraCast = false) {
+        const scene = this.scene;
+        if (!scene.player || scene.gameOver) return;
+
         const traits = new Set(weapon.traits || []);
         const stacks = weapon.traitStacks || {};
         const chaosStack = stacks.chaosSpread || (traits.has('chaosSpread') ? 1 : 0);
@@ -506,6 +576,55 @@ export default class WeaponSystem {
         const giantBoost = giantStack >= 2 ? 1.35 : 1.0;
         const pierce = traits.has('pierce');
         const isHoming = traits.has('homing');
+        const isSpiral = traits.has('spiral');
+        const hasBackshot = traits.has('backshot');
+
+        // 신규 특성: 광전사(잃은 체력 비례 증폭), 과부하(N번째 일격 강화), 급소강타
+        let effectiveDamage = weapon.damage;
+        let effectiveTint = weapon.tint;
+        if (traits.has('berserk') && scene.player.maxHealth > 0) {
+            const missingRatio = Phaser.Math.Clamp(1 - (scene.player.health / scene.player.maxHealth), 0, 1);
+            const berserkStack = stacks.berserk || 1;
+            effectiveDamage = Math.round(effectiveDamage * (1 + missingRatio * (0.65 + (berserkStack - 1) * 0.25)));
+        }
+
+        let isOverdriveShot = false;
+        if (!isExtraCast) {
+            this.attackCounter++;
+            if (traits.has('overdrive')) {
+                const odStack = stacks.overdrive || 1;
+                const interval = odStack >= 3 ? 3 : (odStack >= 2 ? 4 : 5);
+                if (this.attackCounter % interval === 0) {
+                    isOverdriveShot = true;
+                    effectiveDamage = Math.round(effectiveDamage * (odStack >= 2 ? 2.5 : 2.1));
+                    effectiveTint = 0xffdd44;
+                    scene.cameras.main.shake(45, 0.003);
+                }
+            }
+            // 연속시전 (doubleCast)
+            if (traits.has('doubleCast')) {
+                const dcStack = stacks.doubleCast || 1;
+                if (Math.random() < (0.28 + (dcStack - 1) * 0.16)) {
+                    scene.time.delayedCall(95, () => {
+                        if (!scene.gameOver && scene.player?.active) {
+                            this.performProceduralAttack(pointer, weapon, true);
+                        }
+                    });
+                }
+            }
+            // 포탑소환 (miniTurret)
+            if (traits.has('miniTurret')) {
+                const mtStack = stacks.miniTurret || 1;
+                if (Math.random() < (0.2 + (mtStack - 1) * 0.08)) {
+                    this.spawnMiniTurret(scene.player.x, scene.player.y, effectiveDamage * 0.65, effectiveTint, mtStack);
+                }
+            }
+        }
+
+        const critStack = stacks.critMastery || (traits.has('critMastery') ? 1 : 0);
+        const bonusCritChance = critStack * 0.18;
+        const bonusCritMult = critStack * 0.45;
+        const dmgOpts = { bonusCritChance, bonusCritMult, traits: weapon.traits, traitStacks: stacks };
 
         const baseSpreadCount = chaosStack >= 2
             ? Phaser.Math.Between(5, 8)
@@ -513,21 +632,28 @@ export default class WeaponSystem {
         const count = baseSpreadCount;
 
         if (weapon.baseForm === 'lightning') {
-            this.castLightning(weapon.damage, weapon.tint, weapon.traits, stacks);
+            this.castLightning(effectiveDamage, effectiveTint, weapon.traits, stacks);
             scene.soundManager?.playMagic();
             return;
         }
 
         if (weapon.baseForm === 'sword') {
             const waveCount = chaosStack >= 2 ? 5 : (chaosStack === 1 ? 3 : 1);
-            this.swingSword(pointer, weapon.damage, (isGiant ? 1.65 : 1.2) * giantBoost, weapon.traits, waveCount, weapon.tint, stacks);
+            this.swingSword(pointer, effectiveDamage, (isGiant ? 1.65 : 1.2) * giantBoost, weapon.traits, waveCount, effectiveTint, stacks);
+            if (hasBackshot) {
+                const backPtr = {
+                    worldX: scene.player.x * 2 - pointer.worldX,
+                    worldY: scene.player.y * 2 - pointer.worldY
+                };
+                this.swingSword(backPtr, Math.round(effectiveDamage * 0.8), (isGiant ? 1.4 : 1.05) * giantBoost, weapon.traits, 1, effectiveTint, stacks);
+            }
             scene.soundManager?.playSword();
             return;
         }
 
         if (weapon.baseForm === 'bomb') {
             const explodeBonus = (stacks.explodeOnHit || 0) >= 2 ? 1.4 : 1.0;
-            this.throwBomb(pointer, weapon.damage, Math.round((isGiant ? 160 : 110) * giantBoost * explodeBonus), weapon.traits, stacks);
+            this.throwBomb(pointer, effectiveDamage, Math.round((isGiant ? 160 : 110) * giantBoost * explodeBonus), weapon.traits, stacks);
             scene.soundManager?.playShoot();
             return;
         }
@@ -542,12 +668,14 @@ export default class WeaponSystem {
                     frame: weapon.frame,
                     scale: (isGiant ? 1.55 : 1.1) * giantBoost,
                     bodySize: Math.round(22 * giantBoost),
-                    damage: weapon.damage,
+                    damage: effectiveDamage,
                     pierce: true,
-                    tint: weapon.tint,
+                    tint: effectiveTint,
                     onHitTraits: weapon.traits,
                     traitStacks: stacks,
-                    angularVelocity: 540
+                    angularVelocity: 540,
+                    bonusCritChance,
+                    bonusCritMult
                 });
                 const startAngle = (Math.PI * 2 / orbitCount) * i;
                 const radius = Math.round((isGiant ? 115 : 80) * giantBoost);
@@ -570,45 +698,49 @@ export default class WeaponSystem {
         }
 
         if (weapon.baseForm === 'laser') {
-            const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
+            const baseAngle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY);
+            const angles = hasBackshot ? [baseAngle, baseAngle + Math.PI] : [baseAngle];
             const length = giantStack >= 2 ? 900 : (isGiant ? 750 : 550);
-            const endX = scene.player.x + Math.cos(angle) * length;
-            const endY = scene.player.y + Math.sin(angle) * length;
-            const color = weapon.tint || 0x00ffff;
-
-            const gfx = scene.add.graphics().setDepth(12);
-            gfx.lineStyle(Math.round((isGiant ? 22 : 14) * giantBoost), color, 0.35);
-            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
-            gfx.lineStyle(Math.round((isGiant ? 12 : 7) * giantBoost), color, 0.85);
-            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
-            gfx.lineStyle(Math.round((isGiant ? 5 : 3) * giantBoost), 0xffffff, 1);
-            gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
-
-            const muzzle = scene.add.circle(scene.player.x + Math.cos(angle) * 20, scene.player.y + Math.sin(angle) * 20, Math.round((isGiant ? 18 : 12) * giantBoost), 0xffffff, 0.9).setDepth(13);
-            scene.tweens.add({
-                targets: [gfx, muzzle],
-                alpha: 0,
-                duration: 160,
-                onComplete: () => { gfx.destroy(); muzzle.destroy(); }
-            });
-
-            const line = new Phaser.Geom.Line(scene.player.x, scene.player.y, endX, endY);
+            const color = effectiveTint || 0x00ffff;
             const hitRadius = Math.round((isGiant ? 34 : 24) * giantBoost);
-            scene.enemies?.children?.each(enemy => {
-                if (!enemy.active) return;
-                const circle = new Phaser.Geom.Circle(enemy.x, enemy.y, hitRadius);
-                if (Phaser.Geom.Intersects.LineToCircle(line, circle)) {
-                    scene.handleDamage?.(enemy, weapon.damage);
-                    scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: weapon.damage }, enemy);
-                }
-            });
-            scene.bossGroup?.children?.each(boss => {
-                if (!boss.active) return;
-                const bossCircle = new Phaser.Geom.Circle(boss.x, boss.y, hitRadius + 28);
-                if (Phaser.Geom.Intersects.LineToCircle(line, bossCircle)) {
-                    scene.handleDamage?.(boss, weapon.damage);
-                    scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: weapon.damage }, boss);
-                }
+
+            angles.forEach(angle => {
+                const endX = scene.player.x + Math.cos(angle) * length;
+                const endY = scene.player.y + Math.sin(angle) * length;
+
+                const gfx = scene.add.graphics().setDepth(12);
+                gfx.lineStyle(Math.round((isGiant ? 22 : 14) * giantBoost), color, 0.35);
+                gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+                gfx.lineStyle(Math.round((isGiant ? 12 : 7) * giantBoost), color, 0.85);
+                gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+                gfx.lineStyle(Math.round((isGiant ? 5 : 3) * giantBoost), 0xffffff, 1);
+                gfx.lineBetween(scene.player.x, scene.player.y, endX, endY);
+
+                const muzzle = scene.add.circle(scene.player.x + Math.cos(angle) * 20, scene.player.y + Math.sin(angle) * 20, Math.round((isGiant ? 18 : 12) * giantBoost), 0xffffff, 0.9).setDepth(13);
+                scene.tweens.add({
+                    targets: [gfx, muzzle],
+                    alpha: 0,
+                    duration: 160,
+                    onComplete: () => { gfx.destroy(); muzzle.destroy(); }
+                });
+
+                const line = new Phaser.Geom.Line(scene.player.x, scene.player.y, endX, endY);
+                scene.enemies?.children?.each(enemy => {
+                    if (!enemy.active) return;
+                    const circle = new Phaser.Geom.Circle(enemy.x, enemy.y, hitRadius);
+                    if (Phaser.Geom.Intersects.LineToCircle(line, circle)) {
+                        scene.handleDamage?.(enemy, effectiveDamage, isOverdriveShot ? '#ffdd44' : null, dmgOpts);
+                        scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: effectiveDamage, rotation: angle }, enemy);
+                    }
+                });
+                scene.bossGroup?.children?.each(boss => {
+                    if (!boss.active) return;
+                    const bossCircle = new Phaser.Geom.Circle(boss.x, boss.y, hitRadius + 28);
+                    if (Phaser.Geom.Intersects.LineToCircle(line, bossCircle)) {
+                        scene.handleDamage?.(boss, effectiveDamage, isOverdriveShot ? '#ffdd44' : null, dmgOpts);
+                        scene.triggerOnHitTraits?.({ onHitTraits: weapon.traits, traitStacks: stacks, customDamage: effectiveDamage, rotation: angle }, boss);
+                    }
+                });
             });
             scene.soundManager?.playShoot();
             return;
@@ -617,71 +749,81 @@ export default class WeaponSystem {
         const baseAngle = Phaser.Math.RadToDeg(
             Phaser.Math.Angle.Between(scene.player.x, scene.player.y, pointer.worldX, pointer.worldY)
         );
+        const dirOffsets = hasBackshot ? [0, 180] : [0];
 
-        for (let i = 0; i < count; i++) {
-            const bullet = scene.bullets.get(scene.player.x, scene.player.y);
-            if (!bullet) continue;
+        for (const dirOff of dirOffsets) {
+            const shotCount = dirOff === 0 ? count : Math.max(1, Math.ceil(count / 2));
+            for (let i = 0; i < shotCount; i++) {
+                const bullet = scene.bullets.get(scene.player.x, scene.player.y);
+                if (!bullet) continue;
 
-            const isBoomerang = weapon.baseForm === 'boomerang';
-            const isFlame = weapon.baseForm === 'flame';
+                const isBoomerang = weapon.baseForm === 'boomerang';
+                const isFlame = weapon.baseForm === 'flame';
 
-            let tex = pierce ? 'fx_bolt' : 'fx_spark';
-            let frm = undefined;
-            let scl = (isGiant ? 1.55 : 1.05) * giantBoost;
-            let angVel = pierce ? 0 : 480;
+                let tex = pierce ? 'fx_bolt' : 'fx_spark';
+                let frm = undefined;
+                let scl = (isGiant ? 1.55 : 1.05) * giantBoost * (isOverdriveShot ? 1.25 : 1);
+                let angVel = pierce ? 0 : 480;
 
-            if (isBoomerang && weapon.frame !== undefined) {
-                tex = 'weapon_sprites';
-                frm = weapon.frame;
-                scl = (isGiant ? 1.65 : 1.15) * giantBoost;
-                angVel = 840;
-            } else if (isFlame) {
-                tex = 'fx_flame';
-                scl = (isGiant ? 1.3 : 0.85) * giantBoost;
-                angVel = 0;
-            }
+                if (isBoomerang && weapon.frame !== undefined) {
+                    tex = 'weapon_sprites';
+                    frm = weapon.frame;
+                    scl = (isGiant ? 1.65 : 1.15) * giantBoost;
+                    angVel = 840;
+                } else if (isFlame) {
+                    tex = 'fx_flame';
+                    scl = (isGiant ? 1.3 : 0.85) * giantBoost;
+                    angVel = 0;
+                }
 
-            this.initBullet(bullet, {
-                texture: tex,
-                frame: frm,
-                scale: scl,
-                bodySize: Math.round((isGiant ? 26 : 18) * giantBoost),
-                damage: weapon.damage,
-                pierce,
-                isHoming,
-                tint: isFlame ? null : weapon.tint,
-                onHitTraits: weapon.traits,
-                traitStacks: stacks,
-                bounce: traits.has('bounce'),
-                angularVelocity: angVel
-            });
-
-            const spread = traits.has('chaosSpread') ? Phaser.Math.Between(-45, 45) : (i - (count - 1) / 2) * 14;
-            const angleDeg = baseAngle + spread;
-            if (!isBoomerang) bullet.setRotation(Phaser.Math.DegToRad(angleDeg));
-            const speed = isFlame ? 320 : 480;
-            scene.physics.velocityFromAngle(angleDeg, speed, bullet.body.velocity);
-
-            if (isBoomerang) {
-                scene.time.delayedCall(380, () => {
-                    if (!bullet.active || !scene.player) return;
-                    const ret = Phaser.Math.Angle.Between(bullet.x, bullet.y, scene.player.x, scene.player.y);
-                    scene.physics.velocityFromRotation(ret, 460, bullet.body.velocity);
+                this.initBullet(bullet, {
+                    texture: tex,
+                    frame: frm,
+                    scale: scl,
+                    bodySize: Math.round((isGiant ? 26 : 18) * giantBoost),
+                    damage: effectiveDamage,
+                    pierce,
+                    isHoming,
+                    tint: isFlame ? null : effectiveTint,
+                    onHitTraits: weapon.traits,
+                    traitStacks: stacks,
+                    bounce: traits.has('bounce'),
+                    angularVelocity: angVel,
+                    spiral: isSpiral,
+                    bonusCritChance,
+                    bonusCritMult
                 });
-            }
 
-            if (isFlame) {
-                scene.tweens.add({
-                    targets: bullet,
-                    scale: scl * 1.8,
-                    alpha: 0.2,
-                    duration: 350,
-                    onComplete: () => { if (bullet.active) bullet.destroy(); }
-                });
-            } else {
-                scene.time.delayedCall(1800, () => {
-                    if (bullet.active) bullet.destroy();
-                });
+                const spread = traits.has('chaosSpread') ? Phaser.Math.Between(-45, 45) : (i - (shotCount - 1) / 2) * 14;
+                const angleDeg = baseAngle + dirOff + spread;
+                const angleRad = Phaser.Math.DegToRad(angleDeg);
+                if (!isBoomerang) bullet.setRotation(angleRad);
+                const speed = isFlame ? 320 : 480;
+                bullet.spiralBaseAngle = angleRad;
+                bullet.spiralSpeed = speed;
+                scene.physics.velocityFromAngle(angleDeg, speed, bullet.body.velocity);
+
+                if (isBoomerang) {
+                    scene.time.delayedCall(380, () => {
+                        if (!bullet.active || !scene.player) return;
+                        const ret = Phaser.Math.Angle.Between(bullet.x, bullet.y, scene.player.x, scene.player.y);
+                        scene.physics.velocityFromRotation(ret, 460, bullet.body.velocity);
+                    });
+                }
+
+                if (isFlame) {
+                    scene.tweens.add({
+                        targets: bullet,
+                        scale: scl * 1.8,
+                        alpha: 0.2,
+                        duration: 350,
+                        onComplete: () => { if (bullet.active) bullet.destroy(); }
+                    });
+                } else {
+                    scene.time.delayedCall(1800, () => {
+                        if (bullet.active) bullet.destroy();
+                    });
+                }
             }
         }
         scene.soundManager?.playShoot();
@@ -699,8 +841,17 @@ export default class WeaponSystem {
         const targets = [...scene.enemies.getChildren(), ...scene.bossGroup.getChildren()].filter(t => t.active);
         if (targets.length === 0) return;
 
+        const now = scene.time.now;
         scene.bullets.children.each(b => {
-            if (b.active && b.isHoming) {
+            if (!b.active) return;
+            if (b.isSpiral && !b.isHoming && b.body) {
+                const age = (now - (b.spiralBirth || now)) / 1000;
+                const weave = Math.sin(age * 16) * 0.75;
+                const curAng = (b.spiralBaseAngle || 0) + weave;
+                b.setRotation(curAng);
+                scene.physics.velocityFromRotation(curAng, b.spiralSpeed || 480, b.body.velocity);
+            }
+            if (b.isHoming && targets.length > 0) {
                 let nearest = null;
                 let minDist = Infinity;
                 for (const t of targets) {

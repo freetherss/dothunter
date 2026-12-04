@@ -7,6 +7,7 @@ import UpgradeSystem from '../systems/UpgradeSystem.js';
 import ProceduralWeaponGenerator from '../systems/ProceduralWeaponGenerator.js';
 import SoundManager from '../utils/SoundManager.js';
 import { itemMap, weaponStats, monsterStats } from '../config/gameConfig.js';
+import { rollDropRarity, getRarityInfo } from '../config/weaponTraits.js';
 
 export default class GameScene extends Phaser.Scene {
     constructor() {
@@ -115,10 +116,15 @@ export default class GameScene extends Phaser.Scene {
         this.isDashing = false;
         this.dashCooldown = 1800;
         this.lastDashTime = -9999;
+        this.activeAcidZones = 0;
+        this.activeBlackholes = 0;
+        this.activeOrbitBlades = 0;
+        this._lastAcidZoneTime = 0;
+        this._lastBlackholeTime = 0;
 
         // 초반 생존이 쾌적한 스타터 무기 8종 큐레이션
         const starterPool = ['gun', 'smg', 'shuriken', 'dagger', 'sword', 'bow', 'flamethrower', 'boomerang'];
-        this.weaponInventory = [Phaser.Utils.Array.GetRandom(starterPool) || 'gun'];
+        this.weaponInventory = [{ key: Phaser.Utils.Array.GetRandom(starterPool) || 'gun', rarity: 'common' }];
         this.maxWeaponSlots = 2;
         this.fixedWeapon = null;
 
@@ -259,7 +265,7 @@ export default class GameScene extends Phaser.Scene {
         });
     }
 
-    spawnJackpotWeaponBurst(x, y, count = 3, includePotion = false) {
+    spawnJackpotWeaponBurst(x, y, count = 3, includePotion = false, minRarity = 'rare') {
         const currentStage = typeof this.stageManager?.currentStage === 'number' ? this.stageManager.currentStage : 99;
         const weaponKeys = Object.keys(itemMap).filter(
             k => itemMap[k].type === 'weapon' && (itemMap[k].minStage || 1) <= currentStage
@@ -270,7 +276,8 @@ export default class GameScene extends Phaser.Scene {
             const angle = (Math.PI * 2 / count) * i + Phaser.Math.FloatBetween(-0.25, 0.25);
             const dx = Phaser.Math.Clamp(x + Math.cos(angle) * 48, 40, cam.width - 40);
             const dy = Phaser.Math.Clamp(y + Math.sin(angle) * 48, 60, cam.height - 80);
-            this.dropItem(dx, dy, Phaser.Utils.Array.GetRandom(weaponKeys));
+            const rarity = rollDropRarity(currentStage, { minRarity, luckBonus: 0.25 });
+            this.dropItem(dx, dy, Phaser.Utils.Array.GetRandom(weaponKeys), rarity);
         }
         if (includePotion) {
             this.dropItem(
@@ -337,15 +344,32 @@ export default class GameScene extends Phaser.Scene {
         return nearest ? { worldX: nearest.x, worldY: nearest.y } : null;
     }
 
-    handleDamage(entity, damage, tagColor = null) {
+    handleDamage(entity, damage, tagColor = null, dmgOpts = {}) {
         if (!entity || !entity.active) return;
 
         const isBossEntity = entity instanceof Boss;
         if (isBossEntity && entity.isPhaseTransitioning) return;
 
-        const isCrit = Math.random() < (this.critChance || 0.12);
-        const baseDamage = damage * (this.upgradeSystem?.damageMultiplier ?? 1);
-        const rawDamage = isCrit ? baseDamage * (this.critMultiplier || 2.0) : baseDamage;
+        const traits = dmgOpts.traits || this.fixedWeapon?.traits || [];
+        const stacks = dmgOpts.traitStacks || this.fixedWeapon?.traitStacks || {};
+
+        const effCritChance = Math.min(0.95, (this.critChance || 0.12) + (dmgOpts.bonusCritChance || 0));
+        const effCritMult = (this.critMultiplier || 2.0) + (dmgOpts.bonusCritMult || 0);
+        const isCrit = Math.random() < effCritChance;
+        let baseDamage = damage * (this.upgradeSystem?.damageMultiplier ?? 1);
+
+        // 처형(execute): 보스 추가 피해 / 일반 몬스터 저체력 즉사
+        let wasExecuted = false;
+        if (traits.includes('execute')) {
+            const exStack = stacks.execute || 1;
+            if (isBossEntity) {
+                baseDamage *= (exStack >= 2 ? 1.55 : 1.35);
+            } else if (entity.maxHp && (entity.hp / entity.maxHp) <= (exStack >= 2 ? 0.32 : 0.24)) {
+                wasExecuted = true;
+            }
+        }
+
+        const rawDamage = wasExecuted ? (entity.hp + 1) : (isCrit ? baseDamage * effCritMult : baseDamage);
 
         let appliedDamage = rawDamage;
         if (isBossEntity && typeof entity.applyBossDamage === 'function') {
@@ -353,6 +377,11 @@ export default class GameScene extends Phaser.Scene {
             if (appliedDamage <= 0) return;
         } else {
             entity.hp -= appliedDamage;
+        }
+
+        if (wasExecuted) {
+            tagColor = '#ff2266';
+            this.spawnDamageText(entity.x, entity.y - 18, 999, true, '#ff2266');
         }
 
         if (isCrit) {
@@ -408,12 +437,38 @@ export default class GameScene extends Phaser.Scene {
 
         if (entity.hp <= 0) {
             const isBoss = entity instanceof Boss;
-            const gainedScore = isBoss
+            const activeTraits = this.fixedWeapon?.traits || [];
+            const activeStacks = this.fixedWeapon?.traitStacks || {};
+            const wealthStack = activeTraits.includes('wealth') ? (activeStacks.wealth || 1) : 0;
+            const wealthScoreMult = wealthStack > 0 ? (1 + 0.35 * wealthStack) : 1;
+
+            const gainedScore = Math.round((isBoss
                 ? (entity.scoreValue || 1000)
-                : Math.max(2, Math.round((entity.scoreValue || 10) * 0.25));
+                : Math.max(2, Math.round((entity.scoreValue || 10) * 0.25))) * wealthScoreMult);
             this.score += gainedScore;
             this.uiManager.updateScore(this.score);
             this.uiManager.updateLevel(this.upgradeSystem.level, this.score, this.upgradeSystem.nextLevelScore);
+
+            // 흡혈(lifesteal): 처치 시 확률적 HP 회복
+            if (activeTraits.includes('lifesteal') && this.player?.active) {
+                const lsStack = activeStacks.lifesteal || 1;
+                if (Math.random() < (0.18 + (lsStack - 1) * 0.12)) {
+                    const healAmt = lsStack >= 2 ? 4 : 2;
+                    this.player.health = Math.min(this.player.maxHealth, this.player.health + healAmt);
+                    this.uiManager.updateHealthBar(this.player.health, this.player.maxHealth);
+                }
+            }
+
+            // 맹독(poison) 사망 시 주변 전염
+            if (!isBoss && entity._poisonStacks > 0) {
+                const px = entity.x;
+                const py = entity.y;
+                this.enemies.children.each(other => {
+                    if (other.active && other !== entity && Phaser.Math.Distance.Between(px, py, other.x, other.y) <= 115) {
+                        this._applyPoison(other, Math.max(6, Math.round((this.fixedWeapon?.damage || 16) * 0.35)), 1);
+                    }
+                });
+            }
 
             if (isBoss) {
                 const bx = entity.x;
@@ -424,10 +479,10 @@ export default class GameScene extends Phaser.Scene {
                 if (entity.isGoldenMimic) {
                     this.soundManager.playJackpot();
                     this.cameras.main.shake(180, 0.01);
-                    this.spawnJackpotWeaponBurst(entity.x, entity.y, 3, false);
-                    this.showCenterToast('★ 황금 미믹 격파! 무기 3개 잭팟! ★', '#ffd700');
+                    this.spawnJackpotWeaponBurst(entity.x, entity.y, 3, false, 'rare');
+                    this.showCenterToast('★ 황금 미믹 격파! 희귀+ 무기 3개 잭팟! ★', '#ffd700');
                 } else {
-                    const dropChance = 9 + (this.dropRateBonus || 0);
+                    const dropChance = 9 + (this.dropRateBonus || 0) + (wealthStack * 4);
                     const dropRoll = Phaser.Math.Between(1, 100);
                     if (dropRoll <= dropChance) {
                         const currentStage = typeof this.stageManager?.currentStage === 'number' ? this.stageManager.currentStage : 99;
@@ -442,12 +497,21 @@ export default class GameScene extends Phaser.Scene {
         }
     }
 
-    dropItem(x, y, itemKey) {
+    dropItem(x, y, itemKey, forcedRarity = null) {
         const itemData = itemMap[itemKey];
         if (!itemData) return;
 
-        const auraColor = itemData.type === 'heal' ? 0x00ff88 : (itemData.tint && itemData.tint !== 0xffffff ? itemData.tint : 0xffd700);
-        const aura = this.add.circle(x, y, 22, auraColor, 0.35).setDepth(1);
+        const currentStage = typeof this.stageManager?.currentStage === 'number' ? this.stageManager.currentStage : 3;
+        const rarity = itemData.type === 'weapon'
+            ? (forcedRarity || rollDropRarity(currentStage))
+            : 'common';
+        const rarityInfo = getRarityInfo(rarity);
+
+        const auraColor = itemData.type === 'heal' ? 0x00ff88 : rarityInfo.hex;
+        const auraAlpha = rarity === 'legendary' ? 0.55 : (rarity === 'treasure' ? 0.45 : 0.3);
+        const aura = this.add.circle(x, y, rarity === 'legendary' ? 26 : 22, auraColor, auraAlpha)
+            .setStrokeStyle(rarity === 'common' ? 0 : 2, auraColor, 0.9)
+            .setDepth(1);
 
         const dropScale = itemData.sheet === 'weapon_sprites' ? 1.2 : 0.085;
         const drop = this.itemDrops.create(x, y, itemData.sheet || 'item_sprites', itemData.frame)
@@ -455,6 +519,7 @@ export default class GameScene extends Phaser.Scene {
             .setTint(itemData.tint ?? 0xffffff)
             .setDepth(2);
         drop.itemKey = itemKey;
+        drop.rarity = rarity;
         drop.aura = aura;
 
         this.tweens.add({
@@ -503,11 +568,159 @@ export default class GameScene extends Phaser.Scene {
             projectile.hitCooldowns.set(target, now);
         }
 
-        this.handleDamage(target, projectile.customDamage ?? weaponStats.gun.damage);
+        this.handleDamage(target, projectile.customDamage ?? weaponStats.gun.damage, null, {
+            bonusCritChance: projectile.bonusCritChance || 0,
+            bonusCritMult: projectile.bonusCritMult || 0,
+            traits: projectile.onHitTraits,
+            traitStacks: projectile.traitStacks
+        });
         this.triggerOnHitTraits(projectile, target);
         if (!projectile.pierce && projectile.active) {
             projectile.destroy();
         }
+    }
+
+    _applyBurn(target, tickDmg, stack = 1) {
+        if (!target?.active) return;
+        if (target._burnTimer) target._burnTimer.remove(false);
+        target._burnTimer = this.time.addEvent({
+            delay: 500,
+            repeat: stack >= 2 ? 6 : 4,
+            callback: () => {
+                if (!target.active || this.gameOver) return;
+                this.handleDamage(target, tickDmg, '#ff6622');
+            }
+        });
+    }
+
+    _applyPoison(target, tickDmg, stack = 1) {
+        if (!target?.active) return;
+        target._poisonStacks = Math.min(4, (target._poisonStacks || 0) + stack);
+        if (target._poisonTimer) target._poisonTimer.remove(false);
+        target._poisonTimer = this.time.addEvent({
+            delay: 600,
+            repeat: 5,
+            callback: () => {
+                if (!target.active || this.gameOver) return;
+                const dmg = Math.max(4, Math.round(tickDmg * (0.65 + (target._poisonStacks || 1) * 0.35)));
+                this.handleDamage(target, dmg, '#44ff66');
+            }
+        });
+    }
+
+    _spawnAcidZone(x, y, tickDmg, stack = 1) {
+        const now = this.time.now;
+        if (this.activeAcidZones >= 4 || now - this._lastAcidZoneTime < 420) return;
+        this._lastAcidZoneTime = now;
+        this.activeAcidZones++;
+
+        const radius = stack >= 2 ? 78 : 58;
+        const pool = this.add.circle(x, y, radius, 0x22cc55, 0.24)
+            .setStrokeStyle(2, 0x66ff88, 0.8)
+            .setDepth(3);
+
+        const tickEvt = this.time.addEvent({
+            delay: 400,
+            repeat: stack >= 2 ? 6 : 4,
+            callback: () => {
+                if (!pool.active || this.gameOver) return;
+                const targets = [...this.enemies.getChildren(), ...this.bossGroup.getChildren()].filter(t => t.active);
+                for (const t of targets) {
+                    if (Phaser.Math.Distance.Between(x, y, t.x, t.y) <= radius) {
+                        this.handleDamage(t, tickDmg, '#66ff88');
+                    }
+                }
+            }
+        });
+
+        this.time.delayedCall(stack >= 2 ? 2800 : 2100, () => {
+            tickEvt.remove(false);
+            if (pool.active) pool.destroy();
+            this.activeAcidZones = Math.max(0, this.activeAcidZones - 1);
+        });
+    }
+
+    _spawnBlackhole(x, y, tickDmg, stack = 1) {
+        const now = this.time.now;
+        if (this.activeBlackholes >= 2 || now - this._lastBlackholeTime < 900) return;
+        this._lastBlackholeTime = now;
+        this.activeBlackholes++;
+
+        const radius = stack >= 2 ? 145 : 110;
+        const vortex = this.add.circle(x, y, radius * 0.35, 0x6b21a8, 0.42)
+            .setStrokeStyle(3, 0xc084fc, 0.9)
+            .setDepth(4);
+
+        const pullEvt = this.time.addEvent({
+            delay: 40,
+            repeat: stack >= 2 ? 36 : 26,
+            callback: () => {
+                if (!vortex.active || this.gameOver) return;
+                vortex.rotation += 0.2;
+                this.enemies.children.each(e => {
+                    if (!e.active) return;
+                    const dist = Phaser.Math.Distance.Between(e.x, e.y, x, y);
+                    if (dist <= radius && dist > 10) {
+                        const ang = Phaser.Math.Angle.Between(e.x, e.y, x, y);
+                        e.x += Math.cos(ang) * (stack >= 2 ? 3.8 : 2.6);
+                        e.y += Math.sin(ang) * (stack >= 2 ? 3.8 : 2.6);
+                    }
+                });
+            }
+        });
+
+        this.time.delayedCall(stack >= 2 ? 1500 : 1100, () => {
+            pullEvt.remove(false);
+            if (vortex.active) {
+                this.weaponSystem?.spawnExplosionFx(x, y, radius * 0.75, 0xa855f7);
+                const targets = [...this.enemies.getChildren(), ...this.bossGroup.getChildren()].filter(t => t.active);
+                for (const t of targets) {
+                    if (Phaser.Math.Distance.Between(x, y, t.x, t.y) <= radius * 0.8) {
+                        this.handleDamage(t, tickDmg, '#c084fc');
+                    }
+                }
+                vortex.destroy();
+            }
+            this.activeBlackholes = Math.max(0, this.activeBlackholes - 1);
+        });
+    }
+
+    _spawnOrbitBlade(damage, stack = 1) {
+        if (this.activeOrbitBlades >= 4 || !this.player?.active) return;
+        this.activeOrbitBlades++;
+
+        const blade = this.bullets.get(this.player.x, this.player.y);
+        if (!blade) {
+            this.activeOrbitBlades = Math.max(0, this.activeOrbitBlades - 1);
+            return;
+        }
+        this.weaponSystem.initBullet(blade, {
+            texture: 'fx_slash_wave',
+            scale: stack >= 2 ? 0.85 : 0.65,
+            bodySize: 28,
+            damage: Math.max(10, Math.round(damage * 0.75)),
+            pierce: true,
+            tint: 0x38bdf8,
+            angularVelocity: 600
+        });
+        const startAng = Phaser.Math.FloatBetween(0, Math.PI * 2);
+        const radius = stack >= 2 ? 95 : 75;
+        let step = 0;
+        const evt = this.time.addEvent({
+            delay: 16,
+            repeat: 150,
+            callback: () => {
+                if (!blade.active || !this.player?.active) { evt.remove(false); return; }
+                step++;
+                const a = startAng + step * 0.14;
+                blade.setPosition(this.player.x + Math.cos(a) * radius, this.player.y + Math.sin(a) * radius);
+            }
+        });
+        this.time.delayedCall(2500, () => {
+            evt.remove(false);
+            if (blade.active) blade.destroy();
+            this.activeOrbitBlades = Math.max(0, this.activeOrbitBlades - 1);
+        });
     }
 
     triggerOnHitTraits(projectile, hitTarget) {
@@ -593,6 +806,41 @@ export default class GameScene extends Phaser.Scene {
                 hitTarget._chillTimer = null;
             });
         }
+        if (traits.includes('knockback') && hitTarget.active && !(hitTarget instanceof Boss) && hitTarget.body) {
+            const kbStack = stacks.knockback || 1;
+            const pushAngle = this.player
+                ? Phaser.Math.Angle.Between(this.player.x, this.player.y, hitTarget.x, hitTarget.y)
+                : (projectile.rotation || 0);
+            const pushDist = kbStack >= 2 ? 32 : 20;
+            hitTarget.x += Math.cos(pushAngle) * pushDist;
+            hitTarget.y += Math.sin(pushAngle) * pushDist;
+        }
+        if (traits.includes('burn') && hitTarget.active) {
+            const bStack = stacks.burn || 1;
+            const tickDmg = Math.max(5, Math.round((projectile.customDamage ?? 16) * (bStack >= 2 ? 0.35 : 0.24)));
+            this._applyBurn(hitTarget, tickDmg, bStack);
+        }
+        if (traits.includes('poison') && hitTarget.active) {
+            const pStack = stacks.poison || 1;
+            const tickDmg = Math.max(5, Math.round((projectile.customDamage ?? 16) * 0.26));
+            this._applyPoison(hitTarget, tickDmg, pStack);
+        }
+        if (traits.includes('acidZone')) {
+            const aStack = stacks.acidZone || 1;
+            const tickDmg = Math.max(6, Math.round((projectile.customDamage ?? 16) * (aStack >= 2 ? 0.42 : 0.3)));
+            this._spawnAcidZone(hitTarget.x, hitTarget.y, tickDmg, aStack);
+        }
+        if (traits.includes('blackhole')) {
+            const bhStack = stacks.blackhole || 1;
+            const burstDmg = Math.max(12, Math.round((projectile.customDamage ?? 18) * (bhStack >= 2 ? 1.15 : 0.85)));
+            this._spawnBlackhole(hitTarget.x, hitTarget.y, burstDmg, bhStack);
+        }
+        if (traits.includes('orbitBlade')) {
+            const obStack = stacks.orbitBlade || 1;
+            if (Math.random() < (0.26 + (obStack - 1) * 0.12)) {
+                this._spawnOrbitBlade(projectile.customDamage ?? 18, obStack);
+            }
+        }
     }
 
     fuseWeapons() {
@@ -613,8 +861,8 @@ export default class GameScene extends Phaser.Scene {
 
         const cam = this.cameras.main;
         const overlay = this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.78).setDepth(25);
-        const box = this.add.rectangle(cam.width / 2, cam.height / 2, 520, 290, 0x1a1a2e, 0.96)
-            .setStrokeStyle(4, customWeapon.isOverclock ? 0xffd700 : 0x66ccff)
+        const box = this.add.rectangle(cam.width / 2, cam.height / 2, 540, 300, 0x1a1a2e, 0.96)
+            .setStrokeStyle(4, customWeapon.rarityHex || 0x66ccff)
             .setDepth(26);
         const header = this.add.text(cam.width / 2, cam.height / 2 - 108, '무기 조합 가챠 중...', {
             fontSize: '20px',
@@ -665,18 +913,22 @@ export default class GameScene extends Phaser.Scene {
                         this.soundManager.playFanfare();
                     }
 
+                    const rLabel = customWeapon.rarityLabel || customWeapon.tier || '보통';
                     const banner = customWeapon.hiddenRecipe
-                        ? `★ 히든 레시피 발동! [${customWeapon.tier}등급] ★`
-                        : (customWeapon.isOverclock
-                            ? `★ OVERCLOCK 대성공! [${customWeapon.tier}등급] ★`
-                            : `★ ${ingredients.length}개 무기 합체 성공! [${customWeapon.tier}등급] ★`);
+                        ? `★ 히든 레시피 발동! [${rLabel}] ★`
+                        : (customWeapon.promoted
+                            ? `★ 등급 승급! [${rLabel}] 돌파! ★`
+                            : (customWeapon.isOverclock
+                                ? `★ OVERCLOCK 대성공! [${rLabel}] ★`
+                                : `★ ${ingredients.length}개 무기 합체 성공! [${rLabel}] ★`));
 
                     header.setText(banner);
-                    header.setColor(customWeapon.tierColor || '#ffd700');
+                    header.setColor(customWeapon.rarityColor || '#ffd700');
                     iconPreview.setTint(customWeapon.tint ?? 0xffffff).setVisible(true);
                     slotText.setText(customWeapon.label);
-                    slotText.setColor(customWeapon.tierColor || '#ffd700');
-                    statText.setText(`공격력: ${customWeapon.damage}  |  쿨타임: ${customWeapon.cooldown}ms  |  형태: ${customWeapon.baseForm.toUpperCase()}`);
+                    slotText.setColor(customWeapon.rarityColor || '#ffd700');
+                    const slotStatus = `${(customWeapon.traits || []).length}/${customWeapon.maxTraitSlots || 4}`;
+                    statText.setText(`등급: ${rLabel} | 공격력: ${customWeapon.damage} | 쿨타임: ${customWeapon.cooldown}ms | 슬롯: ${slotStatus}`);
                     traitText.setText(`[특성: ${customWeapon.traitLabels.join(' · ')}]\n클릭하여 전투 재개`);
 
                     overlay.setInteractive({ useHandCursor: true }).once('pointerdown', () => {
@@ -695,18 +947,20 @@ export default class GameScene extends Phaser.Scene {
 
         this.soundManager.playPickup();
         if (itemData.type === 'weapon') {
+            const entry = { key: drop.itemKey, rarity: drop.rarity || 'common' };
+            const rarityInfo = getRarityInfo(entry.rarity);
             if (this.weaponInventory.length < this.maxWeaponSlots) {
-                this.weaponInventory.push(drop.itemKey);
+                this.weaponInventory.push(entry);
             } else {
-                this.weaponInventory[this.weaponInventory.length - 1] = drop.itemKey;
+                this.weaponInventory[this.weaponInventory.length - 1] = entry;
             }
             this.uiManager.updateWeaponSlots(this.weaponInventory, this.maxWeaponSlots, this.fixedWeapon);
             const label = weaponStats[drop.itemKey]?.label || drop.itemKey;
-            const pickupText = this.add.text(player.x, player.y - 38, `${label} 습득!`, {
-                fontSize: '15px',
+            const pickupText = this.add.text(player.x, player.y - 38, `[${rarityInfo.label}] ${label} 습득!`, {
+                fontSize: entry.rarity === 'legendary' ? '18px' : '15px',
                 fontFamily: 'Arial, sans-serif',
                 fontStyle: 'bold',
-                color: '#ffe066',
+                color: rarityInfo.color,
                 stroke: '#000000',
                 strokeThickness: 4
             }).setOrigin(0.5).setDepth(20);
