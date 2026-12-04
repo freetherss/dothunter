@@ -6,6 +6,7 @@ import StageManager from '../systems/StageManager.js';
 import UpgradeSystem from '../systems/UpgradeSystem.js';
 import ProceduralWeaponGenerator from '../systems/ProceduralWeaponGenerator.js';
 import FieldObjectManager from '../systems/FieldObjectManager.js';
+import { saveManager } from '../systems/SaveManager.js';
 import SoundManager from '../utils/SoundManager.js';
 import { itemMap, weaponStats, monsterStats } from '../config/gameConfig.js';
 import { rollDropRarity, getRarityInfo } from '../config/weaponTraits.js';
@@ -128,17 +129,18 @@ export default class GameScene extends Phaser.Scene {
         this.relics = [];
         this.isEndlessMode = false;
         this.isModalOpen = false;
+        this._runRecorded = false;
         this.activeAcidZones = 0;
         this.activeBlackholes = 0;
         this.activeOrbitBlades = 0;
         this._lastAcidZoneTime = 0;
         this._lastBlackholeTime = 0;
 
-        // 초반 생존이 쾌적한 스타터 무기 8종 큐레이션
+        // 초반 생존이 쾌적한 스타터 무기 8종 큐레이션 + 로비 창고 장착 무기 출격 지원
         const starterPool = ['gun', 'smg', 'shuriken', 'dagger', 'sword', 'bow', 'flamethrower', 'boomerang'];
         this.weaponInventory = [{ key: Phaser.Utils.Array.GetRandom(starterPool) || 'gun', rarity: 'common' }];
         this.maxWeaponSlots = 2;
-        this.fixedWeapon = null;
+        this.fixedWeapon = data?.equippedWeapon ? JSON.parse(JSON.stringify(data.equippedWeapon)) : null;
 
         // Groups (뱀서형 핵앤슬래시 밀도 대응 확장)
         this.bullets = this.physics.add.group({ defaultKey: 'bullet_effect', maxSize: 160 });
@@ -1268,9 +1270,25 @@ export default class GameScene extends Phaser.Scene {
         });
     }
 
+    _saveRunProgress(cleared = false) {
+        if (this._runRecorded) return null;
+        this._runRecorded = true;
+        return saveManager.recordRunResult({
+            score: this.score,
+            chapter: this.stageManager?.currentStage || 1,
+            gold: this.gold,
+            weapon: this.fixedWeapon,
+            cleared
+        });
+    }
+
     showVictoryChoiceModal() {
         this.isModalOpen = true;
         this.physics.pause();
+        const saved = this._saveRunProgress(true);
+        const vaultMsg = saved?.vaultResult?.added
+            ? '✓ 최종 조합 무기가 창고에 자동 보관되었습니다!'
+            : (saved?.vaultResult?.reason === 'full' ? '⚠ 창고가 가득 차 무기를 보관하지 못했습니다.' : '');
 
         const cam = this.cameras.main;
         const cx = cam.width / 2;
@@ -1278,9 +1296,9 @@ export default class GameScene extends Phaser.Scene {
         const ui = [];
 
         const overlay = this.add.rectangle(cx, cy, cam.width, cam.height, 0x000000, 0.85).setDepth(28).setScrollFactor(0);
-        const box = this.add.rectangle(cx, cy, 560, 360, 0x0f172a, 0.98)
+        const box = this.add.rectangle(cx, cy, 580, 380, 0x0f172a, 0.98)
             .setStrokeStyle(4, 0xfbbf24, 1).setDepth(29).setScrollFactor(0);
-        const header = this.add.text(cx, cy - 132, '🏆 VICTORY! 정규 런 클리어! 🏆', {
+        const header = this.add.text(cx, cy - 142, '🏆 VICTORY! 정규 런 클리어! 🏆', {
             fontSize: '28px',
             fill: '#fbbf24',
             fontStyle: 'bold'
@@ -1288,44 +1306,45 @@ export default class GameScene extends Phaser.Scene {
 
         const wLabel = this.fixedWeapon ? `[${this.fixedWeapon.rarityLabel}] ${this.fixedWeapon.label}` : '기본 무기';
         const relicNames = this.relics.length > 0 ? this.relics.map(r => r.title).join(', ') : '없음';
-        const summary = this.add.text(cx, cy - 30,
-            `최종 점수: ${this.score}  |  총 처치: ${this.stageManager?.totalKills || 0}  |  골드: ${this.gold}G\n\n최종 무기: ${wLabel}\n보유 유물: ${relicNames}`,
+        const summary = this.add.text(cx, cy - 28,
+            `최종 점수: ${this.score}  |  총 처치: ${this.stageManager?.totalKills || 0}  |  획득 골드: +${this.gold}G\n\n최종 무기: ${wLabel}\n보유 유물: ${relicNames}\n${vaultMsg}`,
             {
-                fontSize: '15px',
+                fontSize: '14px',
                 fill: '#e2e8f0',
                 align: 'center',
                 lineSpacing: 6,
-                wordWrap: { width: 510 }
+                wordWrap: { width: 530 }
             }
         ).setOrigin(0.5).setDepth(30).setScrollFactor(0);
 
-        const endlessBtn = this.add.rectangle(cx - 125, cy + 110, 220, 48, 0x7c2d12, 0.96)
+        const endlessBtn = this.add.rectangle(cx - 135, cy + 120, 230, 48, 0x7c2d12, 0.96)
             .setStrokeStyle(3, 0xf97316, 1).setDepth(30).setScrollFactor(0).setInteractive({ useHandCursor: true });
-        const endlessTxt = this.add.text(cx - 125, cy + 110, '🔥 무한 심연(6+) 도전', {
+        const endlessTxt = this.add.text(cx - 135, cy + 120, '🔥 무한 심연(6+) 도전', {
             fontSize: '16px', fill: '#ffedd5', fontStyle: 'bold'
         }).setOrigin(0.5).setDepth(31).setScrollFactor(0);
 
-        const restartBtn = this.add.rectangle(cx + 125, cy + 110, 220, 48, 0x1e3a8a, 0.96)
+        const lobbyBtn = this.add.rectangle(cx + 135, cy + 120, 230, 48, 0x1e3a8a, 0.96)
             .setStrokeStyle(3, 0x38bdf8, 1).setDepth(30).setScrollFactor(0).setInteractive({ useHandCursor: true });
-        const restartTxt = this.add.text(cx + 125, cy + 110, '🔄 새 런 시작', {
+        const lobbyTxt = this.add.text(cx + 135, cy + 120, '🏛 로비 & 창고로 귀환', {
             fontSize: '16px', fill: '#e0f2fe', fontStyle: 'bold'
         }).setOrigin(0.5).setDepth(31).setScrollFactor(0);
 
         endlessBtn.on('pointerdown', () => {
             this.isEndlessMode = true;
+            this._runRecorded = false; // 무한 심연 추가 정산 허용
             ui.forEach(o => { if (o && o.active !== false) o.destroy(); });
             this.isModalOpen = false;
             this.physics.resume();
             this.stageManager.startStage(6);
         });
 
-        restartBtn.on('pointerdown', () => {
+        lobbyBtn.on('pointerdown', () => {
             ui.forEach(o => { if (o && o.active !== false) o.destroy(); });
             this.isModalOpen = false;
-            this.scene.restart();
+            this.scene.start('StartScene');
         });
 
-        ui.push(overlay, box, header, summary, endlessBtn, endlessTxt, restartBtn, restartTxt);
+        ui.push(overlay, box, header, summary, endlessBtn, endlessTxt, lobbyBtn, lobbyTxt);
     }
 
     endGame(result = 'lose') {
@@ -1333,23 +1352,37 @@ export default class GameScene extends Phaser.Scene {
         this.gameOver = true;
         this.stageManager.clearTimers();
         this.physics.pause();
+        const saved = this._saveRunProgress(result === 'win');
+        const vaultMsg = saved?.vaultResult?.added
+            ? '✓ 최종 조합 무기 창고 보관 완료!'
+            : '';
 
         const cam = this.cameras.main;
         const title = result === 'win' ? 'VICTORY!' : 'GAME OVER';
         const color = result === 'win' ? '#00ff88' : '#ff4444';
 
-        this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.6).setDepth(10).setScrollFactor(0);
-        this.add.text(cam.width / 2, cam.height / 2 - 60, title, { fontSize: '48px', fill: color, fontStyle: 'bold' }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
-        this.add.text(cam.width / 2, cam.height / 2, `Final Score: ${this.score}`, { fontSize: '24px', fill: '#fff' }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
+        this.add.rectangle(cam.width / 2, cam.height / 2, cam.width, cam.height, 0x000000, 0.7).setDepth(10).setScrollFactor(0);
+        this.add.text(cam.width / 2, cam.height / 2 - 90, title, { fontSize: '48px', fill: color, fontStyle: 'bold' }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
+        this.add.text(cam.width / 2, cam.height / 2 - 22, `Final Score: ${this.score}  |  Gold: +${this.gold}G\n${vaultMsg}`, {
+            fontSize: '20px', fill: '#fde047', align: 'center', lineSpacing: 6
+        }).setOrigin(0.5).setDepth(11).setScrollFactor(0);
 
-        const restartBtn = this.add.text(cam.width / 2, cam.height / 2 + 60, 'Click to Restart', {
-            fontSize: '22px',
+        const restartBtn = this.add.text(cam.width / 2 - 115, cam.height / 2 + 65, '🔄 다시 도전', {
+            fontSize: '20px',
             fill: '#ffff00',
             backgroundColor: '#333',
             padding: { x: 16, y: 8 }
         }).setOrigin(0.5).setDepth(11).setScrollFactor(0).setInteractive({ useHandCursor: true });
 
-        restartBtn.on('pointerdown', () => this.scene.restart());
+        const lobbyBtn = this.add.text(cam.width / 2 + 115, cam.height / 2 + 65, '🏛 로비 & 창고', {
+            fontSize: '20px',
+            fill: '#38bdf8',
+            backgroundColor: '#1e293b',
+            padding: { x: 16, y: 8 }
+        }).setOrigin(0.5).setDepth(11).setScrollFactor(0).setInteractive({ useHandCursor: true });
+
+        restartBtn.on('pointerdown', () => this.scene.restart({ equippedWeapon: saveManager.getEquippedWeapon() }));
+        lobbyBtn.on('pointerdown', () => this.scene.start('StartScene'));
     }
 
     update(time, delta) {
